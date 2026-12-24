@@ -1,6 +1,7 @@
 """Data-free exact folding for supported graph interfaces."""
 
 from collections.abc import Collection, Sequence
+from math import isfinite
 
 import numpy as np
 
@@ -89,6 +90,7 @@ def fold(
     fraction: float,
     indices: Collection[int],
     *,
+    adaptive: bool = False,
     xp=np,
 ) -> None:
     """Preserve V^-1 A, including the transposed linear output pair."""
@@ -103,5 +105,17 @@ def fold(
         receivers = eligible[i]
         a = _matrix(layers, i, receivers, xp)
         effective = layer.latent.solve(a, transpose=not receivers)
-        _assign(layers, i, receivers, (1 - fraction) * a + fraction * effective, xp)
-        layer.latent = layer.latent.scaled(1 - fraction)
+        applied = fraction
+        if adaptive:
+            # One fraction for the entire interface keeps all branches equivalent.
+            cfg = layer.learning
+            relative = float(xp.linalg.norm(effective - a)) / (
+                float(xp.linalg.norm(a)) + cfg.epsilon
+            )
+            if not isfinite(relative):
+                raise FloatingPointError("Nonfinite consolidation proposal")
+            tau = cfg.tau * layer.stats.control_scale
+            applied = fraction * (tau / (tau + relative))
+        _assign(layers, i, receivers, (1 - applied) * a + applied * effective, xp)
+        layer.latent = layer.latent.scaled(1 - applied)
+        layer.stats.last_consolidation_fraction = applied

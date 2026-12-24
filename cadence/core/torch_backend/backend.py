@@ -5,7 +5,8 @@ from copy import copy
 import numpy as np
 import torch
 
-from .inference import relax
+from ..numpy import rows
+from .inference import readout, relax
 from .latent import fold, transfer, widen
 from .learning import update
 from .operations import TorchLayer
@@ -140,6 +141,36 @@ class TorchBackend:
                     self.replays[key] = Replay(plan, layers, fixed, cfg, self.options)
                 return self.replays[key](layers, fixed), layers
         return relax(plan, layers, fixed, cfg, generator, self.options), layers
+
+    @torch.no_grad()
+    def local_backward(self, model, bound, result):
+        # Cadence deltas point downhill. PyTorch optimizers expect derivatives
+        # of the objective, averaged over examples and summed over tied uses.
+        n = len(result.states[0])
+
+        def accumulate(p, grad):
+            if p.grad is None:
+                p.grad = grad
+            else:
+                p.grad.add_(grad)
+
+        for i, layer in enumerate(bound):
+            inputs = result.plan.arguments(result.states, i)
+            directions = layer.parameter_gradients(inputs, result.deltas[i])
+            for name, direction in directions.items():
+                accumulate(layer.params[name], direction / -n)
+            if layer.latent is not None:
+                source = result.states[result.plan.inputs + i]
+                drive = result.errors[i]
+                if layer.loss is not None:
+                    # A supervised readout is H V^-1. Use its scores and the
+                    # loss drive through that solve, rather than the label state.
+                    _, drive, source = readout(
+                        layer.loss, layer.forward(*inputs), source, layer.latent
+                    )
+                grad = layer.latent.correction_gradient(rows(source), rows(drive), n)
+                accumulate(layer.latent.parameters[0], grad)
+            model.layers[i].operation = model.layers[i].after_batch(inputs)
 
     @torch.no_grad()
     def learn(self, model, staged, bound, result):

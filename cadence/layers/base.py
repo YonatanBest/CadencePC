@@ -21,6 +21,7 @@ class Diagnostics:
     v_lr: float = 0.0
     transfer_rate: float = 0.0
     transfer_proposal: float = 0.0
+    last_consolidation_fraction: float = 0.0
     energy_before: float = 0.0
     energy_after: float = 0.0
     w_grad_norm: float = 0.0

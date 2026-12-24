@@ -160,6 +160,67 @@ class Cadence:
     def parameter_count(self) -> int:
         return sum(self.layers[group[0]].parameter_count for group in self.plan.groups)
 
+    def parameters(self) -> tuple[torch.Tensor, ...]:
+        """Return task and unfactorized latent tensors once per shared group."""
+        self._check_external_learning()
+        params = []
+        for group in self.plan.groups:
+            layer = self.layers[group[0]]
+            params.extend(layer.params.values())
+            if layer.latent is not None:
+                params.extend(layer.latent.parameters)
+        return tuple(params)
+
+    def _check_external_learning(self) -> None:
+        if self._torch is None:
+            raise ValueError("External optimizers require the torch backend")
+        if any(layer.spec.rank is not None for layer in self.layers):
+            raise ValueError("External optimizers require unfactorized latent maps")
+
+    def project_latents(self) -> None:
+        """Enforce each V radius in place after an external optimizer step."""
+        self._check_external_learning()
+        for group in self.plan.groups:
+            latent = self.layers[group[0]].latent
+            if latent is not None:
+                latent.project_in_place()
+
+    def finish_optimizer_step(self, trace: Inference) -> None:
+        """After optimizer.step(), project V, transfer and run any scheduled fold.
+
+        Pass the trace from this batch's local_backward. The optimizer keeps its
+        parameter references and running moments across both transformations.
+        """
+        if trace.plan is not self.plan:
+            raise ValueError("Use a trace from this model and its current graph")
+        self.project_latents()
+        if self._fold_due() or any(layer.transfer.enabled for layer in self.layers):
+            with self._transaction() as staged:
+                self._apply_mechanisms(staged, trace.states)
+        self.batches_trained += 1
+
+    def local_backward(
+        self,
+        x: Batch,
+        target: Batch,
+        *,
+        config: InferenceConfig | None = None,
+        seed: int | None = None,
+    ) -> Inference:
+        """Relax once and accumulate mean local gradients for an external torch optimizer.
+
+        Call optimizer.zero_grad() before this method and optimizer.step() afterwards.
+        Then call finish_optimizer_step(trace) for projection, transfer and consolidation.
+        Gradients alone do not advance the batch counter. As in train_batch, training
+        operations can update their running statistics.
+        """
+        self._check_external_learning()
+        if target is None:
+            raise ValueError("Training requires targets")
+        result, bound = self._infer(x, target, "training", config, seed)
+        self._torch.local_backward(self, bound, result)
+        return result
+
     def _data(self, x: Batch, target: Batch | None = None) -> dict[int, Array]:
         plan = self.plan
         names = plan.names[: plan.inputs]
@@ -315,12 +376,21 @@ class Cadence:
                     layer.operation = self.layers[i].operation.after_batch(
                         self.plan.arguments(result.states, i)
                     )
-            self._transfer(staged, result.states)
-            schedule = self.consolidation
-            if schedule.every and (self.batches_trained + 1) % schedule.every == 0:
-                self._fold(staged, schedule.fraction, self.transferable_indices)
+            self._apply_mechanisms(staged, result.states)
         self.batches_trained += 1
         return result
+
+    def _fold_due(self) -> bool:
+        every = self.consolidation.every
+        return every is not None and (self.batches_trained + 1) % every == 0
+
+    def _apply_mechanisms(self, staged, states):
+        self._transfer(staged, states)
+        if self._fold_due():
+            schedule = self.consolidation
+            self._fold(
+                staged, schedule.fraction, self.transferable_indices, adaptive=schedule.adaptive
+            )
 
     def fit(
         self,
@@ -371,9 +441,9 @@ class Cadence:
         apply = self._torch.transfer if self._torch else transfer
         apply(self.plan, staged, states)
 
-    def _fold(self, staged, fraction, indices):
+    def _fold(self, staged, fraction, indices, *, adaptive=False):
         apply = self._torch.fold if self._torch else fold
-        apply(self.plan, staged, fraction, indices)
+        apply(self.plan, staged, fraction, indices, adaptive=adaptive)
 
     def consolidate(
         self, fraction: float = 1.0, *, indices: Sequence[int] | None = None

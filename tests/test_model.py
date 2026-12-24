@@ -234,6 +234,55 @@ class ModelTests(unittest.TestCase):
             assert_allclose(a.equilibrium(self.x), b.equilibrium(self.x))
         self.assertEqual(a.batches_trained, 4)
 
+    def test_adaptive_fold_uses_each_post_transfer_proposal(self):
+        schedule = ConsolidationConfig(every=2, fraction=0.1, adaptive=True)
+        net = self.model(consolidation=schedule, transfer=PAIR, learning=ADAPT)
+        reference = self.model(transfer=PAIR, learning=ADAPT)
+        for i in range(2):
+            net.train_batch(self.x, self.y)
+            reference.train_batch(self.x, self.y)
+            if i == 0:
+                for layer in net.layers:
+                    self.assertEqual(layer.stats.last_consolidation_fraction, 0)
+        hidden, readout, output = reference.layers
+        for index, a, v in (
+            (0, readout.W, hidden.V),
+            (2, np.vstack((output.W, output.b)).T, output.V.T),
+        ):
+            relative = np.linalg.norm(np.linalg.solve(v, a) - a) / (
+                np.linalg.norm(a) + ADAPT.epsilon
+            )
+            expected = schedule.fraction * ADAPT.tau / (ADAPT.tau + relative)
+            self.assertGreater(expected, 0)
+            self.assertLess(expected, schedule.fraction)
+            self.assertAlmostEqual(
+                net.layers[index].stats.last_consolidation_fraction, expected
+            )
+            reference.consolidate(expected, indices=[index])
+        assert_allclose(net.equilibrium(self.x), reference.equilibrium(self.x))
+        for actual, ref in zip(net.layers, reference.layers, strict=True):
+            assert_allclose(actual.W, ref.W)
+            if ref.V is not None:
+                assert_allclose(actual.V, ref.V, atol=1e-14)
+        before = net.equilibrium(self.x)
+        net.consolidate()
+        assert_allclose(net.predict(self.x, mode="one_pass"), before, atol=1e-12)
+        self.assertEqual(net.layers[0].stats.last_consolidation_fraction, 1)
+
+    def test_adaptive_fold_zero_proposal_and_validation(self):
+        with self.assertRaisesRegex(TypeError, "adaptive"):
+            ConsolidationConfig(adaptive="off")
+        net = Cadence(
+            3,
+            [Layer(2)],
+            learning=LearningConfig(w_lr=0, v_lr=0),
+            consolidation=ConsolidationConfig(every=1, fraction=0.2, adaptive=True),
+        )
+        net.layers[0].W.fill(0)
+        net.train_batch(self.x, self.y)
+        self.assertEqual(net.layers[0].stats.last_consolidation_fraction, 0.2)
+        assert_array_equal(net.layers[0].W, 0)
+
     def test_fit_last_batch_and_rng_isolation(self):
         a, b = self.model(), self.model()
         a.predict(self.x, config=InferenceConfig(init="random"))

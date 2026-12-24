@@ -229,6 +229,16 @@ def compute(op, inputs, p):
 
 
 class TorchLayer(BoundLayer):
+    @torch.no_grad()
+    def install(self, candidate):
+        # A paired update can replace V. Keep the original tensor registered
+        # with an external optimizer, including through manual consolidation.
+        latent = self.latent
+        super().install(candidate)
+        if latent is not None and latent.rank is None and latent is not self.latent:
+            latent.parameters[0].copy_(self.latent.parameters[0])
+            self.latent = latent
+
     def __init__(self, source, backend):
         self.__dict__.update(vars(source))
         self.params = {k: backend.tensor(v) for k, v in source.params.items()}

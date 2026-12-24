@@ -23,7 +23,17 @@ python -m pip install -e ".[torch]"
 
 ## Run on CUDA
 
-[MNIST](experiments/MNIST.ipynb) trains a digit classifier. [Fashion-MNIST](experiments/FashionMNIST.ipynb) compares Cadence with backpropagation and Adam on three paired seeds. Select the **Cadence CUDA** kernel in either notebook. The first cell prints the GPU name or a CPU fallback message.
+[MNIST](experiments/MNIST.ipynb) trains a digit classifier. [Fashion-MNIST](experiments/FashionMNIST.ipynb) compares Cadence without V, diagonal V, block sizes 4, 8 and 16, and full V. Backpropagation provides a reference. Each seed uses matching initial weights, batches and Adam settings. Select the **Cadence CUDA** kernel in either notebook. The first cell prints the GPU name or a CPU fallback message.
+
+The [Fashion-MNIST results](experiments/results/fashion_mnist_v.csv) record the 10-epoch run on an RTX 3070 Ti Laptop GPU, with one row per model and seed. Accuracy is a fraction, and columns ending in `_pp` are paired differences in percentage points. Training time includes all epochs. Predictive metrics use the checkpoint with the lowest validation cross-entropy. Bypass columns use the same checkpoint with V omitted during prediction.
+
+[Transfer and consolidation](experiments/FashionMNIST_Transfer.ipynb) compares neither mechanism, continuous transfer, scheduled consolidation and both. It repeats each condition for block sizes 4, 8 and 16 and for full V. The [per-seed measurements](experiments/results/fashion_mnist_transfer.csv) use the same three seeds and validation rule as the V comparison. Each change in test accuracy is measured against the control with the same seed and structure.
+
+Transfer scales the activity-dependent update by 0.1 every batch. Consolidation folds 10% of the correction into the readout every 25 batches. With both enabled, transfer comes first. The CSV reports the number of folds at checkpoint selection and across all 10 epochs. Compare the selected and final validation metrics to spot late deterioration. The deployment check separately folds the entire correction into a copy of each selected model and compares one-pass scores with equilibrium scores on all 10,000 test images.
+
+Full V became unstable under this 10% schedule. A separate [CPU check on seed 42](experiments/results/fashion_mnist_full_stability.csv) tracked the output weight norms and validation metrics each epoch. At each scheduled fold we measured the largest absolute change in logits divided by the largest absolute pre-update logit on the first 128 validation examples, after projection. This stayed below 0.000001 even as the output weights grew. Reducing the fraction to 1% kept final validation accuracy above 88% in this single-seed check, with and without transfer. The CPU check used no test data.
+
+[Adaptive transfer and consolidation](experiments/FashionMNIST_Adaptive.ipynb) uses the same splits, seeds, architecture and Adam settings. It caps both rates at 0.1, keeps the 25-batch schedule and compares 36 adaptive runs with the previous fixed and disabled controls. Nine extra Full V runs hold each rate at the mean measured during its corresponding adaptive run. This checks how much the timing of the updates matters. The [per-run CSV](experiments/results/fashion_mnist_adaptive.csv) includes rate ranges, output weight norms, final validation metrics and paired test differences. Training jobs overlapped on the GPU, so use the time column only as a rough guide.
 
 For a fresh environment on Windows, these PowerShell commands install the CUDA 12.6 build used for these experiments. Choose a [compatible PyTorch build](https://pytorch.org/get-started/previous-versions/) for other driver versions.
 
@@ -59,7 +69,49 @@ print(trace.energy.device, model.equilibrium(x).argmax(-1))
 
 The model initializes weights once with NumPy for reproducibility. Parameters, latent maps, relaxation states, local updates and predictions then use PyTorch tensors on the selected device. NumPy inputs are accepted. Keep repeated batches on the device to avoid copying them each step. Diagnostics and update decisions read some scalars on the host. Use `tensor.cpu().numpy()` for plotting and `dtype="float64"` for close comparisons with NumPy. Setting `device="cuda"` also selects the torch backend automatically.
 
-Optional `cuda_graphs=True` replays repeated label-clamped dense solves with forward or zero initialization, simple activations and identity or diagonal latent maps. Adaptive T freezes each settled example and records its active step count. Replay still executes the full step budget on the GPU. Other solves use regular PyTorch execution on the same device. For a custom operation on this backend, implement `TorchOperation.compute` with PyTorch tensor operations.
+Optional `cuda_graphs=True` replays repeated label-clamped dense solves with forward or zero initialization and simple activations. Hidden layers can use identity, diagonal, block or full maps. Factorized maps and supervised readouts that require a matrix solve use regular PyTorch execution on the same device. Adaptive T freezes each settled example and records its active step count. Replay still executes the full step budget on the GPU. For a custom operation on this backend, implement `TorchOperation.compute` with PyTorch tensor operations.
+
+### Use a PyTorch optimizer for local learning
+
+The Fashion-MNIST baseline trains weights and biases only. The V comparison adds a learned hidden correction and keeps transfer and consolidation off. The example below enables both mechanisms for block V. All conditions use five fixed relaxation steps and independent Adam instances with the same settings. The step size and momentum control hidden-state inference. Adam sets the parameter learning rate.
+
+```python
+import torch
+from cadence import Cadence, ConsolidationConfig, Dense, InferenceConfig, TransferConfig
+
+hidden_map = dict(structure="block", block_size=8)
+pc = Cadence(
+    784,
+    [
+        Dense(128, activation="relu", initializer="he_normal", **hidden_map),
+        Dense(10, use_v=False),
+    ],
+    backend="torch",
+    device="cuda" if torch.cuda.is_available() else "cpu",
+    loss="cross_entropy",
+    training=InferenceConfig(steps=5, init="forward", step_size=0.08, momentum=0.3),
+    transfer=TransferConfig(enabled=True, rate=0.1, adaptive=False),
+    consolidation=ConsolidationConfig(every=25, fraction=0.1),
+)
+optimizer = torch.optim.Adam(pc.parameters(), lr=0.001)
+x = torch.rand(256, 784, device=pc.device)
+y = torch.randint(10, (256,), device=pc.device)
+optimizer.zero_grad(set_to_none=True)
+trace = pc.local_backward(x, y)
+optimizer.step()
+pc.finish_optimizer_step(trace)
+logits = pc.equilibrium(x)
+```
+
+`parameters()` includes each trainable latent correction once. Full, block and diagonal maps support external optimizers. Use the built-in `train_batch` for factorized maps.
+
+With an external optimizer, call `finish_optimizer_step(trace)` once after each optimizer step. It projects V onto its radius constraint, uses the relaxed activities from the supplied batch for continuous transfer, applies any scheduled consolidation and advances the batch counter. Adam keeps its parameter references and moment estimates. The example enables both mechanisms. Omit either configuration to turn that mechanism off. Calling only `project_latents()` enforces the radius without running the mechanisms or advancing the counter.
+
+Change `hidden_map` to `dict(use_v=False)`, `dict(structure="diagonal")` or `dict(structure="full")` to run the other configurations. For 128 hidden features, a block size of 8 permits 1,024 trainable correction entries. The PyTorch backend masks a dense matrix, so block and full maps allocate the same amount of storage for V.
+
+`equilibrium(x)` solves $zV=h$ for the hidden state before applying the output layer. The notebook also evaluates `predict(x, mode="one_pass")` on each selected checkpoint to measure the effect of bypassing V at prediction time.
+
+`local_backward` holds relaxed states fixed and accumulates gradients of the batch-mean energy in each parameter's `.grad`. Shared weights accumulate contributions from every use. The external optimizer controls the task learning rates. Cadence's built-in gradient clipping and adaptive task updates are bypassed. Use one training path per batch. Recreate the optimizer if you replace the model or grow a layer.
 
 ## Build a graph
 
@@ -354,6 +406,15 @@ One training batch proceeds in this order.
 3. **Constrain V during each trial.** The correction $D=V-I$ is bounded by `radius=0.5` by default, with any radius below one allowed. Automatic rank uses the smallest number of singular directions that retains the requested squared singular-value energy, capped at $\max(1,\lfloor d\,\mathrm{rank\_budget}/2\rfloor)$. A zero correction stores zero columns. Projection can change predictions. Fixed rank uses gradients of the two factors.
 4. **Continuously transfer when enabled.** `TransferConfig(enabled=True, rate=0.1)` couples a hidden $V_i$ to the following $W_{i+1}$ using the inferred activities. At the output it transforms the readout and bias in transposed coordinates. `adaptive=True` chooses $\lambda=\lambda_{\max}\tau/(\tau+r)$ from the relative size $r$ of the full receiving-weight proposal. A zero `rate` disables transfer. Both partners move together even if ordinary prediction error is zero. `net.transfer_batch(x)` performs a separate unlabeled transfer using enabled interfaces.
 5. **Optionally consolidate.** Set `ConsolidationConfig(every=25, fraction=0.1)` for a partial fold every 25 training batches. The counter persists across `fit` calls. The default schedule is off. Call `net.consolidate(0.25, indices=[0])` to fold only the first layer or `net.consolidate()` for all layers. Indices are zero-based.
+
+To enable both adaptive mechanisms, pass these settings to `Cadence`.
+
+```python
+transfer = TransferConfig(enabled=True, adaptive=True, lambda_max=0.1)
+consolidation = ConsolidationConfig(every=25, fraction=0.1, adaptive=True)
+```
+
+Adaptive transfer uses `lambda_max` as its ceiling. Adaptive consolidation uses `fraction` as its ceiling and keeps the scheduled interval. For a hidden layer, let $A$ collect its receiving weights and $B=V^{-1}A$. The schedule computes $r=\|B-A\|_F/(\|A\|_F+\epsilon)$ and applies $f=\mathrm{fraction}\,\tau/(\tau+r)$ to this interface. Here $\tau$ includes the layer's control scale. The new weights are $(1-f)A+fB$, and the new correction is $(1-f)(V-I)$. Read the last applied fraction from `node.stats.last_consolidation_fraction`. Manual calls to `net.consolidate(fraction)` always use the requested value.
 
 For a hidden pair, full consolidation replaces $W_{i+1}$ by $V_i^{-1}W_{i+1}$ and $V_i$ by identity. The paired transfer and consolidation operations preserve the direct equilibrium function up to rounding. Finite-step predictions, clamped energy and later learning can change. Full consolidation keeps the configured layers trainable. Use `one_pass` to skip their latent work at deployment.
 

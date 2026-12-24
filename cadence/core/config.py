@@ -121,15 +121,18 @@ class TransferConfig:
 
 @dataclass(frozen=True, kw_only=True)
 class ConsolidationConfig:
-    """Optional schedule in training batches. Manual folding is always available."""
+    """Fold every N training batches. Adaptive folds use fraction as a ceiling."""
 
     every: int | None = None
     fraction: float = 0.1
+    adaptive: bool = False
 
     def __post_init__(self) -> None:
         if self.every is not None:
             check_count("every", self.every)
         check_fraction("fraction", self.fraction)
+        if not isinstance(self.adaptive, bool):
+            raise TypeError("adaptive must be a boolean")
 
 
 @dataclass(frozen=True)

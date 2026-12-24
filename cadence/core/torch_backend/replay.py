@@ -15,7 +15,13 @@ class Replay:
     def supports(layers, cfg):
         return cfg.init in ("forward", "zeros") and all(
             type(layer.operation) is Dense
-            and (layer.latent is None or layer.latent.diagonal)
+            # A hidden full or block map uses only matrix products. A supervised
+            # readout with that map would require a synchronizing linear solve.
+            and (
+                layer.latent is None
+                or layer.latent.diagonal
+                or (layer.latent.rank is None and layer.loss is None)
+            )
             and layer.activation in ("relu", "linear", "tanh", "sigmoid")
             for layer in layers
         )

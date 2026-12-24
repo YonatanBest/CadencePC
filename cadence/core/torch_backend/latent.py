@@ -96,6 +96,14 @@ class Latent:
             (self.spec.radius / norm.clamp_min(torch.finfo(norm.dtype).tiny)).clamp_max(1)
         )
 
+    @torch.no_grad()
+    def project_in_place(self):
+        # Keep the optimizer's tensor identities and moment estimates intact.
+        if self.mask is not None:
+            self.parameters[0].masked_fill_(~self.mask, 0)
+        for p, projected in zip(self.parameters, self.project().parameters, strict=True):
+            p.copy_(projected)
+
     def _truncate(self, proposal):
         u, s, vh = torch.linalg.svd(proposal, full_matrices=False)
         if s[0] <= torch.finfo(s.dtype).eps:
@@ -105,12 +113,16 @@ class Latent:
         rank = min(cap, 1 + int(torch.searchsorted(energy, self.spec.rank_energy * energy[-1])))
         return replace(self, parameters=(u[:, :rank].contiguous(), vh[:rank].T * s[:rank]))
 
+    def correction_gradient(self, z, error, n):
+        """Derivative of mean local energy with respect to the correction V - I."""
+        if self.diagonal:
+            return (z * error).sum(0) / n
+        g = z.T @ error / n
+        return g if self.mask is None else g * self.mask
+
     def direction(self, z, error, n):
         # Compute the response of Z V to one local gradient step.
-        if self.diagonal:
-            g = (z * error).sum(0) / n
-            response = z * g
-        elif self.rank is not None and self.spec.rank != "auto":
+        if self.rank is not None and self.spec.rank != "auto":
             u, v = self.parameters
             gu, gv = z.T @ (error @ v) / n, error.T @ (z @ u) / n
             norm = (gu.square().sum() + gv.square().sum()).sqrt()
@@ -120,11 +132,8 @@ class Latent:
                 response,
                 lambda lr: replace(self, parameters=(u - lr * gu, v - lr * gv)),
             )
-        else:
-            g = z.T @ error / n
-            if self.mask is not None:
-                g = g * self.mask
-            response = z @ g
+        g = self.correction_gradient(z, error, n)
+        response = z * g if self.diagonal else z @ g
 
         def trial(lr):
             updated = self.correction() - lr * g
@@ -205,8 +214,8 @@ def transfer(plan, layers, states):
 
 
 @torch.no_grad()
-def fold(plan, layers, fraction, indices):
-    fold_layers(plan, layers, fraction, indices, xp=torch)
+def fold(plan, layers, fraction, indices, *, adaptive=False):
+    fold_layers(plan, layers, fraction, indices, adaptive=adaptive, xp=torch)
 
 
 @torch.no_grad()
