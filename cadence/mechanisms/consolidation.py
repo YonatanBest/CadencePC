@@ -47,23 +47,25 @@ def interfaces(plan: Plan, layers: Sequence[BoundLayer]) -> dict[int, tuple[int,
     return result
 
 
-def _matrix(layers: Sequence[BoundLayer], i: int, receivers: tuple[int, ...]) -> Array:
+def _matrix(layers: Sequence[BoundLayer], i: int, receivers: tuple[int, ...], xp=np) -> Array:
     """Use one joint proposal for every consumer of the same source."""
     if not receivers:
         layer = layers[i]
         w = rows(layer.W)
-        return (w if layer.b is None else np.vstack((w, layer.b))).T
+        return (w if layer.b is None else xp.vstack((w, layer.b))).T
     parts = []
     channels = layers[i].shape[-1]
     for j in receivers:
         w = layers[j].W
         blocks = w.reshape(-1, channels, w.shape[-1])
         parts.append(blocks.swapaxes(0, 1).reshape(channels, -1))
-    return parts[0] if len(parts) == 1 else np.concatenate(parts, axis=1)
+    return parts[0] if len(parts) == 1 else xp.concatenate(parts, axis=1)
 
 
-def _assign(layers: Sequence[BoundLayer], i: int, receivers: tuple[int, ...], a: Array) -> None:
-    if not np.isfinite(a).all():
+def _assign(
+    layers: Sequence[BoundLayer], i: int, receivers: tuple[int, ...], a: Array, xp=np
+) -> None:
+    if not xp.isfinite(a).all():
         raise FloatingPointError("Nonfinite receiving weights")
     if not receivers:
         layer = layers[i]
@@ -75,14 +77,19 @@ def _assign(layers: Sequence[BoundLayer], i: int, receivers: tuple[int, ...], a:
     offset = 0
     for j in receivers:
         w = layers[j].W
-        end = offset + w.size // a.shape[0]
+        end = offset + (w.size if xp is np else w.numel()) // a.shape[0]
         blocks = a[:, offset:end].reshape(a.shape[0], -1, w.shape[-1])
         layers[j].W = blocks.swapaxes(0, 1).reshape(w.shape)
         offset = end
 
 
 def fold(
-    plan: Plan, layers: Sequence[BoundLayer], fraction: float, indices: Collection[int]
+    plan: Plan,
+    layers: Sequence[BoundLayer],
+    fraction: float,
+    indices: Collection[int],
+    *,
+    xp=np,
 ) -> None:
     """Preserve V^-1 A, including the transposed linear output pair."""
     if not fraction:
@@ -94,7 +101,7 @@ def fold(
         if i not in eligible:
             raise ValueError(f"No exact consolidation for {plan.names[plan.inputs + i]!r}")
         receivers = eligible[i]
-        a = _matrix(layers, i, receivers)
+        a = _matrix(layers, i, receivers, xp)
         effective = layer.latent.solve(a, transpose=not receivers)
-        _assign(layers, i, receivers, (1 - fraction) * a + fraction * effective)
+        _assign(layers, i, receivers, (1 - fraction) * a + fraction * effective, xp)
         layer.latent = layer.latent.scaled(1 - fraction)

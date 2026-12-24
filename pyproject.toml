@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "cadence-pc"
 version = "0.1.0"
-description = "Predictive coding on NumPy tensor graphs with local learning and latent transformations"
+description = "Predictive coding on NumPy and PyTorch tensor graphs with local learning and latent transformations"
 requires-python = ">=3.10"
 dependencies = ["numpy>=1.24"]
 readme = "README.md"

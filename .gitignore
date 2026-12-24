@@ -2,6 +2,7 @@ __pycache__/
 *.py[cod]
 .ipynb_checkpoints/
 .venv/
+.venv-cuda/
 *.egg-info/
 dist/
 build/

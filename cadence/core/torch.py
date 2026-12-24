@@ -23,7 +23,7 @@ def _torch():
 
 @dataclass(frozen=True, kw_only=True)
 class TorchOperation(Operation):
-    """Define compute with Torch tensors. The solver owns NumPy states and parameters.
+    """Define compute with Torch tensors. The model backend owns states and parameters.
 
     Each derivative is recomputed at the current local inputs. No autograd graph
     is retained between relaxation steps, nodes, or learning trials.

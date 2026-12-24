@@ -74,7 +74,8 @@ class SelfAttention(TorchOperation):
             scores = scores.masked_fill(future, -torch.inf)
         weights = scores.softmax(dim=-1)
         if self._mask is not None:
-            weights = weights * self._tensor(self._mask)
+            mask = self._mask if torch.is_tensor(self._mask) else self._tensor(self._mask)
+            weights = weights * mask
         heads = weights @ project(value, "value")
         return heads.transpose(1, 2).reshape(b, t, d) @ params["output"]
 

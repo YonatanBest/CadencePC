@@ -6,7 +6,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from copy import copy
 from dataclasses import replace
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 from numpy.typing import ArrayLike
@@ -31,6 +31,9 @@ from .inference import Inference, relax
 from .learning import update_task
 from .losses import Loss
 from .numpy import Array, Operation, Shape, batch
+
+if TYPE_CHECKING:
+    import torch
 
 _LEARNING = LearningConfig()
 _TRANSFER = TransferConfig()
@@ -58,6 +61,10 @@ class Cadence:
         post_training: InferenceConfig | None = None,
         prediction: InferenceConfig = _INFERENCE,
         prediction_mode: PredictionMode = "multi_pass",
+        backend: Literal["numpy", "torch"] | None = None,
+        device: str | torch.device | None = None,
+        dtype: str | torch.dtype | None = None,
+        cuda_graphs: bool = False,
         seed: int | None = None,
     ):
         if inputs is None and nodes is None:
@@ -81,6 +88,26 @@ class Cadence:
         self.prediction_mode = prediction_mode
         self.consolidation = consolidation
         self.batches_trained = 0
+        self.backend = ("numpy" if device is None else "torch") if backend is None else backend
+        self._torch = None
+        if self.backend == "torch":
+            from .torch import _torch
+
+            _torch()  # Raise the usual optional dependency error before loading the backend.
+            from .torch_backend.backend import TorchBackend
+
+            self._torch = TorchBackend(device or "cpu", dtype or "float32", cuda_graphs)
+            self.device, self.dtype = self._torch.device, self._torch.dtype
+        elif self.backend == "numpy":
+            if cuda_graphs:
+                raise ValueError("CUDA graphs require the torch CUDA backend")
+            if device not in (None, "cpu") or dtype not in (None, "float64"):
+                raise ValueError(
+                    "NumPy uses CPU float64. Use backend='torch' for other options."
+                )
+            self.device, self.dtype = "cpu", "float64"
+        else:
+            raise ValueError("backend must be numpy or torch")
         # Structural and diagnostic choices must not shift the training streams.
         streams = np.random.SeedSequence(seed).spawn(7)
         (
@@ -93,6 +120,8 @@ class Cadence:
             self._post_shuffle_rng,
         ) = (np.random.default_rng(stream) for stream in streams)
         self.plan, self.layers = compile_graph(inputs, nodes, learning, transfer, rng, factors)
+        if self._torch:
+            self.layers = self._torch.bind(self.layers)
         heads = {self.plan.names[j] for j in self.plan.outputs}
         choices = dict(loss) if isinstance(loss, Mapping) else dict.fromkeys(heads, loss)
         if not choices.keys() <= heads:
@@ -150,9 +179,13 @@ class Cadence:
                 raise ValueError("Clamp at least one known prediction node")
             for name, y in target.items():
                 objective = self.losses.get(name)
-                values[name] = objective.targets(y, self.shapes[name]) if objective else y
+                if self._torch:
+                    values[name] = self._torch.targets(objective, y, self.shapes[name])
+                else:
+                    values[name] = objective.targets(y, self.shapes[name]) if objective else y
+        convert = self._torch.batch if self._torch else batch
         fixed = {
-            j: batch(values[name], plan.shapes[j], name)
+            j: convert(values[name], plan.shapes[j], name)
             for j, name in enumerate(plan.names)
             if name in values
         }
@@ -191,6 +224,8 @@ class Cadence:
             raise ValueError("Use training with targets, prediction without, or post_training")
         if seed is not None:
             rng = np.random.default_rng(seed)
+        if self._torch:
+            return self._torch.infer(self, fixed, config or cfg, rng)
         layers = self.layers
         if target is not None:
             # Never install masks or live batch statistics on an evaluation layer.
@@ -268,19 +303,22 @@ class Cadence:
             raise ValueError("Training requires targets")
         result, bound = self._infer(x, target, phase, config, seed)
         with self._transaction() as staged:
-            for group in self.plan.groups:
-                i = group[0]
-                layer = staged[i]
-                layer.operation = bound[i].operation
-                layer.loss = bound[i].loss
-                update_task(layer, result, group)
-                layer.operation = self.layers[i].operation.after_batch(
-                    self.plan.arguments(result.states, i)
-                )
-            transfer(self.plan, staged, result.states)
+            if self._torch:
+                self._torch.learn(self, staged, bound, result)
+            else:
+                for group in self.plan.groups:
+                    i = group[0]
+                    layer = staged[i]
+                    layer.operation = bound[i].operation
+                    layer.loss = bound[i].loss
+                    update_task(layer, result, group)
+                    layer.operation = self.layers[i].operation.after_batch(
+                        self.plan.arguments(result.states, i)
+                    )
+            self._transfer(staged, result.states)
             schedule = self.consolidation
             if schedule.every and (self.batches_trained + 1) % schedule.every == 0:
-                fold(self.plan, staged, schedule.fraction, self.transferable_indices)
+                self._fold(staged, schedule.fraction, self.transferable_indices)
         self.batches_trained += 1
         return result
 
@@ -304,7 +342,10 @@ class Cadence:
         rng = self._post_shuffle_rng if phase == "post_training" else self._shuffle_rng
         history = []
         for _ in range(epochs):
-            order = rng.permutation(n) if shuffle else np.arange(n)
+            if self._torch:
+                order = self._torch.order(n, shuffle, rng)
+            else:
+                order = rng.permutation(n) if shuffle else np.arange(n)
             total = 0.0
             for start in range(0, n, batch_size):
                 idx = order[start : start + batch_size]
@@ -313,8 +354,8 @@ class Cadence:
                     dest = inputs if j < self.plan.inputs else targets
                     dest[self.plan.names[j]] = value[idx]
                 result = self.train_batch(inputs, targets, phase=phase)
-                total += float(result.energy[-1]) * len(idx)
-            history.append(total / n)
+                total += result.energy[-1] * len(idx)
+            history.append(float(total / n))
         return history
 
     def transfer_batch(
@@ -323,8 +364,16 @@ class Cadence:
         """Relax with post-training settings and transfer without labels."""
         result = self.infer(x, phase="post_training", config=config, seed=seed)
         with self._transaction() as staged:
-            transfer(self.plan, staged, result.states)
+            self._transfer(staged, result.states)
         return result
+
+    def _transfer(self, staged, states):
+        apply = self._torch.transfer if self._torch else transfer
+        apply(self.plan, staged, states)
+
+    def _fold(self, staged, fraction, indices):
+        apply = self._torch.fold if self._torch else fold
+        apply(self.plan, staged, fraction, indices)
 
     def consolidate(
         self, fraction: float = 1.0, *, indices: Sequence[int] | None = None
@@ -338,8 +387,9 @@ class Cadence:
             if i >= len(self.layers):
                 raise IndexError("Layer index out of range")
         with self._transaction() as staged:
-            fold(self.plan, staged, fraction, indices)
+            self._fold(staged, fraction, indices)
 
     def grow(self, index: int, width: int) -> None:
         """Widen widths[index] between batches. Zero selects input features."""
-        self.plan = widen(self.plan, self.layers, index, width, self._train_rng)
+        grow = self._torch.widen if self._torch else widen
+        self.plan = grow(self.plan, self.layers, index, width, self._train_rng)

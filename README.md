@@ -1,6 +1,6 @@
 # Cadence
 
-Cadence trains tensor computation graphs using predictive coding in NumPy. Each node predicts its own state from one or more parents. The solver relaxes free states, then learns from local prediction errors. Dense and convolutional layers can also learn a latent transformation $V$. An optional PyTorch adapter computes predictions and derivatives inside individual graph nodes.
+Cadence trains tensor computation graphs using predictive coding. Each node predicts its own state from one or more parents. The solver relaxes free states, then learns from local prediction errors. Dense and convolutional layers can also learn a latent transformation $V$. NumPy is the default backend. The optional PyTorch backend runs the solver and local updates on CUDA or CPU.
 
 **Start with [Fundamentals.ipynb](Fundamentals.ipynb)** to train a small CNN with integer class labels, dropout and batch normalization. [Graphs.ipynb](Graphs.ipynb) covers a two-head image model, an unrolled recurrent network and a custom trainable operation. [Cadence.ipynb](Cadence.ipynb) explores the dense API, learning rates, inference and consolidation on noisy parity data. The notebooks generate their data locally.
 
@@ -20,6 +20,46 @@ For recurrent layers, self-attention and Transformer blocks, add the optional Py
 ```powershell
 python -m pip install -e ".[torch]"
 ```
+
+## Run on CUDA
+
+[MNIST](experiments/MNIST.ipynb) trains a digit classifier. [Fashion-MNIST](experiments/FashionMNIST.ipynb) compares Cadence with backpropagation and Adam on three paired seeds. Select the **Cadence CUDA** kernel in either notebook. The first cell prints the GPU name or a CPU fallback message.
+
+For a fresh environment on Windows, these PowerShell commands install the CUDA 12.6 build used for these experiments. Choose a [compatible PyTorch build](https://pytorch.org/get-started/previous-versions/) for other driver versions.
+
+```powershell
+python -m venv .venv-cuda
+.\.venv-cuda\Scripts\python.exe -m pip install torch==2.10.0 --index-url https://download.pytorch.org/whl/cu126
+.\.venv-cuda\Scripts\python.exe -m pip install -e ".[notebook,torch]"
+.\.venv-cuda\Scripts\python.exe -m ipykernel install --sys-prefix --name cadence-cuda --display-name "Cadence CUDA"
+.\.venv-cuda\Scripts\jupyter.exe lab
+```
+
+To request CUDA explicitly in Python, set the device on the model. This raises an error if CUDA is unavailable.
+
+```python
+import torch
+from cadence import Cadence, Dense, InferenceConfig
+
+model = Cadence(
+    784,
+    [Dense(128, activation="relu", structure="diagonal"), Dense(10, use_v=False)],
+    loss="cross_entropy",
+    backend="torch",
+    device="cuda",
+    dtype="float32",
+    training=InferenceConfig(steps=30, adaptive_t=True, init="forward"),
+    cuda_graphs=True,
+)
+x = torch.rand(256, 784, device=model.device)
+y = torch.randint(10, (256,), device=model.device)
+trace = model.train_batch(x, y)
+print(trace.energy.device, model.equilibrium(x).argmax(-1))
+```
+
+The model initializes weights once with NumPy for reproducibility. Parameters, latent maps, relaxation states, local updates and predictions then use PyTorch tensors on the selected device. NumPy inputs are accepted. Keep repeated batches on the device to avoid copying them each step. Diagnostics and update decisions read some scalars on the host. Use `tensor.cpu().numpy()` for plotting and `dtype="float64"` for close comparisons with NumPy. Setting `device="cuda"` also selects the torch backend automatically.
+
+Optional `cuda_graphs=True` replays repeated label-clamped dense solves with forward or zero initialization, simple activations and identity or diagonal latent maps. Adaptive T freezes each settled example and records its active step count. Replay still executes the full step budget on the GPU. Other solves use regular PyTorch execution on the same device. For a custom operation on this backend, implement `TorchOperation.compute` with PyTorch tensor operations.
 
 ## Build a graph
 
@@ -166,7 +206,7 @@ net.train_batch(tokens, np.eye(2))
 print(net.predict(tokens, mode="one_pass").shape)  # (2, 2)
 ```
 
-- `RNN`, `LSTM`, `SelfAttention`, `CrossAttention` and `TransformerBlock` use the optional `TorchOperation` adapter. Each block is **one prediction node**. PyTorch differentiates inside that node, including through the recurrent timesteps. The graph solver, parameter storage, adaptive learning and transfer remain in NumPy. The optional `device` argument applies only to that node and defaults to CPU. Moving tensors across devices has a cost on every call.
+- `RNN`, `LSTM`, `SelfAttention`, `CrossAttention` and `TransformerBlock` use the optional `TorchOperation` adapter. Each block is **one prediction node**. PyTorch differentiates inside that node, including through the recurrent timesteps. With the NumPy backend, a node's `device` applies only to that node. With the torch backend, the model device applies to all nodes and the solver.
 - Sequence layers expect `(batch, time, features)`. For named graphs, an RNN accepts an optional initial hidden state as its second parent. An LSTM accepts optional initial hidden and memory states together. The default states are zeros. Attention requires a query feature width divisible by the head count. Add `PositionalEncoding()` after the embedding to represent order. The `causal=True` mask applies to the attention calculation only. Relaxation can carry feedback from later tokens.
 - In a named graph, `Node(CrossAttention(heads=2), "query", "memory")` uses the same memory sequence for keys and values. You can also supply three separate parents in query, key, value order. Keys and values must have the same number of positions. They can have different feature widths. A causal mask keeps key indices up to and including the query index.
 - `LIF` uses hard threshold crossings, subtractive resets and a sigmoid surrogate derivative for feedback. This derivative approximates spike feedback. A relaxed spike node can have continuous values. Use `one_pass` to observe the actual binary predictions of a terminal LIF operation.
@@ -333,7 +373,7 @@ The public API remains available through `from cadence import ...`. The previous
 
 | Package | Responsibility |
 |---|---|
-| [core](cadence/core/) | Model API, graph compilation, configuration, energy, losses, initialization, relaxation and learning. [numpy.py](cadence/core/numpy.py) defines the operation contract and array helpers. [torch.py](cadence/core/torch.py) adapts optional PyTorch nodes |
+| [core](cadence/core/) | Model API, graph compilation, configuration, energy, losses, initialization, relaxation and learning. [numpy.py](cadence/core/numpy.py) defines the operation contract and array helpers. [torch.py](cadence/core/torch.py) adapts optional PyTorch nodes. [torch_backend](cadence/core/torch_backend/) runs a whole model on CUDA or CPU |
 | [layers](cadence/layers/) | Bound parameters and diagnostics, dense projections, convolution, pooling, upsampling, regularization, recurrent, LSTM, attention, Transformer and spiking layers |
 | [mechanisms](cadence/mechanisms/) | Latent maps, continuous transfer, consolidation and widening |
 | [operations](cadence/operations/) | Activations, normalization, token embeddings and tensor manipulation |

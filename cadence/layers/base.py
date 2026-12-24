@@ -83,8 +83,11 @@ class BoundLayer:
         return self.params.get("b")
 
     @b.setter
-    def b(self, value: Array) -> None:
-        self.params["b"] = value
+    def b(self, value: Array | None) -> None:
+        if value is None:
+            self.params.pop("b", None)
+        else:
+            self.params["b"] = value
 
     @property
     def V(self) -> Array | None:
