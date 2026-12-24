@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cadence-pc"
+version = "0.1.0"
+description = "Predictive coding on NumPy tensor graphs with local learning and latent transformations"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.24"]
+readme = "README.md"
+
+[project.optional-dependencies]
+notebook = ["jupyterlab>=4", "ipykernel>=6", "matplotlib>=3.7"]
+torch = ["torch>=2.2"]
+
+[tool.setuptools.packages.find]
+include = ["cadence", "cadence.*"]
+namespaces = false
+
+[tool.ruff]
+target-version = "py310"
+line-length = 96
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "B", "UP"]
