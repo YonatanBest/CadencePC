@@ -120,11 +120,13 @@ class Latent:
         g = z.T @ error / n
         return g if self.mask is None else g * self.mask
 
-    def direction(self, z, error, n):
+    def direction(self, z, error, n, transform=None):
         # Compute the response of Z V to one local gradient step.
         if self.rank is not None and self.spec.rank != "auto":
             u, v = self.parameters
             gu, gv = z.T @ (error @ v) / n, error.T @ (z @ u) / n
+            if transform:
+                gu, gv = transform(self.parameters, (gu, gv))
             norm = (gu.square().sum() + gv.square().sum()).sqrt()
             response = (z @ gu) @ v.T + (z @ u) @ gv.T
             return (
@@ -133,6 +135,8 @@ class Latent:
                 lambda lr: replace(self, parameters=(u - lr * gu, v - lr * gv)),
             )
         g = self.correction_gradient(z, error, n)
+        if transform:
+            (g,) = transform((self.correction(),), (g,))
         response = z * g if self.diagonal else z @ g
 
         def trial(lr):

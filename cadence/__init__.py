@@ -92,12 +92,19 @@ from .operations import (
     SwiGLU,
     Unflatten,
 )
+from .optimizers import SGD, Adagrad, Adam, AdamW, Optimizer, RMSprop
 
 # Keep flat module imports and patches bound to exactly the same module objects.
 for _module in (config, graph, inference, learning, model, latent, transfer):
     _sys.modules[f"{__name__}.{_module.__name__.rsplit('.', 1)[-1]}"] = _module
 
 __all__ = [
+    "Optimizer",
+    "SGD",
+    "Adagrad",
+    "RMSprop",
+    "Adam",
+    "AdamW",
     "CrossAttention",
     "PositionalEncoding",
     "Conv1D",

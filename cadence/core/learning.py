@@ -10,6 +10,7 @@ import numpy as np
 from ..layers.base import BoundLayer
 from ..mechanisms.latent import Factors, squared
 from ..operations.activations import activation_product
+from ..optimizers import Optimizer, _begin_step
 from .energy import mean_energy
 from .inference import Inference
 from .numpy import Array, rows
@@ -38,7 +39,12 @@ def _rate(
     )
 
 
-def update_task(layer: BoundLayer, result: Inference, group: tuple[int, ...]) -> None:
+def update_task(
+    layer: BoundLayer,
+    result: Inference,
+    group: tuple[int, ...],
+    optimizer: Optimizer | None = None,
+) -> None:
     """Take one local step, summing gradients from every use of a tied parameter."""
     plan, states = result.plan, result.states
     n = len(states[0])
@@ -79,12 +85,18 @@ def update_task(layer: BoundLayer, result: Inference, group: tuple[int, ...]) ->
         )
 
     penalty_slope = penalty_curvature = 0.0
+    derivatives = {}
     if cfg.l1 or cfg.l2:
         for k in weights:
             derivative = cfg.l1 * np.sign(params[k]) + cfg.l2 * params[k]
             step[k] = step[k] - derivative
-            penalty_slope += n * float(np.sum(derivative * step[k]))
-            penalty_curvature += n * cfg.l2 * squared(step[k])
+            derivatives[k] = derivative
+    proposal = _begin_step(optimizer, layer)
+    if proposal and cfg.w_lr:
+        step = proposal.task(params, step)
+    for k, derivative in derivatives.items():
+        penalty_slope += n * float(np.sum(derivative * step[k]))
+        penalty_curvature += n * cfg.l2 * squared(step[k])
     w_norm = sqrt(sum(squared(g) for g in step.values()))
     source, drive = z, error
     before = mean_energy(error, n)
@@ -92,7 +104,9 @@ def update_task(layer: BoundLayer, result: Inference, group: tuple[int, ...]) ->
         values, drive, source = layer.loss.readout(layer.forward(*inputs), z, op)
         before = float(values.sum()) / n
     direction = (
-        op.direction(rows(source), rows(drive), n) if op is not None and cfg.v_lr else None
+        op.direction(rows(source), rows(drive), n, proposal.latent if proposal else None)
+        if op is not None and cfg.v_lr
+        else None
     )
     before += penalty(params)
     v_norm = direction.norm if direction is not None else 0.0
@@ -186,6 +200,8 @@ def update_task(layer: BoundLayer, result: Inference, group: tuple[int, ...]) ->
         if adaptive and after > before:
             continue
         layer.params, layer.latent = trial, candidate
+        if proposal:
+            layer.optimizer_state = proposal.state
         stats.w_lr, stats.v_lr, stats.energy_after = wr, vr, after
         signal = (before - after) / (before + cfg.epsilon) / 2**k
         break

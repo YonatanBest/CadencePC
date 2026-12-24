@@ -71,6 +71,47 @@ The model initializes weights once with NumPy for reproducibility. Parameters, l
 
 Optional `cuda_graphs=True` replays repeated label-clamped dense solves with forward or zero initialization and simple activations. Hidden layers can use identity, diagonal, block or full maps. Factorized maps and supervised readouts that require a matrix solve use regular PyTorch execution on the same device. Adaptive T freezes each settled example and records its active step count. Replay still executes the full step budget on the GPU. For a custom operation on this backend, implement `TorchOperation.compute` with PyTorch tensor operations.
 
+## Choose a local optimizer
+
+Pass an optimizer to `Cadence` to use it in `train_batch` and `fit` on NumPy, Torch CPU or CUDA. The components are available from `cadence` and `cadence.optimizers`. Omitting the optimizer preserves the original local gradient updates with separate rates for W and V.
+
+```python
+import numpy as np
+from cadence import SGD, AdamW, Cadence, Dense, InferenceConfig
+
+model = Cadence(
+    4,
+    [Dense(8, activation="relu"), Dense(3, use_v=False)],
+    loss="cross_entropy",
+    training=InferenceConfig(steps=5, init="forward", step_size=0.08),
+    optimizer=SGD(lr=0.02, momentum=0.9, nesterov=True),
+    seed=42,
+)
+x = np.eye(4)
+y = np.array([0, 1, 2, 0])
+history = model.fit(x, y, epochs=3, batch_size=2)
+model.optimizer = AdamW(lr=0.001, v_lr=0.0005, weight_decay=0.01)
+trace = model.train_batch(x, y)
+```
+
+| Component | Example | Update |
+|---|---|---|
+| SGD | `SGD(lr=0.02)` | Plain stochastic gradient descent |
+| Momentum | `SGD(lr=0.02, momentum=0.9)` | Accumulate past gradient directions |
+| Nesterov | `SGD(lr=0.02, momentum=0.9, nesterov=True)` | Combine the current gradient and momentum |
+| Adagrad | `Adagrad(lr=0.01)` | Accumulate squared gradients per coordinate |
+| RMSprop | `RMSprop(lr=0.001, alpha=0.99)` | Smooth squared gradients, with optional momentum |
+| Adam | `Adam(lr=0.001, betas=(0.9, 0.999))` | Bias-correct the first and second moments |
+| AdamW | `AdamW(lr=0.001, weight_decay=0.01)` | Apply weight decay separately from Adam's moment estimates |
+
+The optimizer's `lr` sets the model-wide rate for task parameters and V. Set `v_lr` to choose a separate rate for the latent correction. Setting `v_lr=0` skips its gradient update. Transfer and consolidation remain independent. An explicit layer-level `LearningConfig` overrides both rates for that layer. The existing adaptive W/V flags can still estimate step sizes along the optimizer's directions. Inference momentum controls state relaxation independently of SGD momentum.
+
+Optimizer `weight_decay` applies to all optimized tensors, including biases and latent parameters. `LearningConfig.weight_decay` separately decays only task weight arrays with two or more dimensions. Leave one at zero to avoid applying both. Gradient clipping in `LearningConfig` limits the proposed directions after the optimizer computes them.
+
+Each model owns its history. Shared nodes accumulate their gradients before one optimizer update. An accepted update advances history once, including when the solver halves its trial step. Transfer and manual or scheduled consolidation preserve history. Assigning `model.optimizer` starts fresh history and keeps weights and batch counters. Assign `None` to restore the original model-wide learning rates. Growing a layer resets the history of resized layers.
+
+Block, diagonal and full V use their stored correction coordinates. Fixed rank uses the two factors. With adaptive rank, momentum and adaptive optimizers store history in dense correction coordinates so it survives changes to the factor basis. Plain SGD without weight decay retains the compact projected update.
+
 ### Use a PyTorch optimizer for local learning
 
 The Fashion-MNIST baseline trains weights and biases only. The V comparison adds a learned hidden correction and keeps transfer and consolidation off. The example below enables both mechanisms for block V. All conditions use five fixed relaxation steps and independent Adam instances with the same settings. The step size and momentum control hidden-state inference. Adam sets the parameter learning rate.
@@ -438,3 +479,4 @@ The public API remains available through `from cadence import ...`. The previous
 | [layers](cadence/layers/) | Bound parameters and diagnostics, dense projections, convolution, pooling, upsampling, regularization, recurrent, LSTM, attention, Transformer and spiking layers |
 | [mechanisms](cadence/mechanisms/) | Latent maps, continuous transfer, consolidation and widening |
 | [operations](cadence/operations/) | Activations, normalization, token embeddings and tensor manipulation |
+| [optimizers](cadence/optimizers.py) | Native SGD, momentum, Nesterov, Adagrad, RMSprop, Adam and AdamW |

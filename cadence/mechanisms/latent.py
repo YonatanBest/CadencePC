@@ -12,6 +12,8 @@ import numpy as np
 from ..core.config import Layer
 from ..core.numpy import Array
 
+Transform = Callable[[tuple[Array, ...], tuple[Array, ...]], tuple[Array, ...]]
+
 
 def squared(x: Array) -> float:
     return float(np.sum(x * x))
@@ -42,7 +44,13 @@ class Latent(ABC):
         """Replace D with factor * D."""
 
     @abstractmethod
-    def direction(self, z: Array, error: Array, batch_size: int | None = None) -> Direction:
+    def direction(
+        self,
+        z: Array,
+        error: Array,
+        batch_size: int | None = None,
+        transform: Transform | None = None,
+    ) -> Direction:
         """Compute the local descent proposal at frozen inferred states."""
 
     @abstractmethod
@@ -117,17 +125,23 @@ class Blocks(Latent):
     def norm(self) -> float:
         return sqrt(sum(squared(g) for g in self.groups))
 
-    def direction(self, z: Array, error: Array, batch_size: int | None = None) -> Direction:
+    def direction(
+        self,
+        z: Array,
+        error: Array,
+        batch_size: int | None = None,
+        transform: Transform | None = None,
+    ) -> Direction:
         grads = []
         for section, g in self.sections():
             x = self._pack(z[:, section], g)
             y = self._pack(error[:, section], g)
             grads.append((x.swapaxes(1, 2) @ y) / (batch_size or len(z)))
-        gradient = Blocks(tuple(grads))
+        gradient = Blocks(transform(self.groups, tuple(grads)) if transform else tuple(grads))
 
         def trial(rate: float) -> Blocks:
             return Blocks(
-                tuple(g - rate * dg for g, dg in zip(self.groups, grads, strict=True))
+                tuple(g - rate * dg for g, dg in zip(self.groups, gradient.groups, strict=True))
             )
 
         return Direction(gradient.norm(), gradient.offset(z), trial)
@@ -207,9 +221,12 @@ class Factors(Latent):
         if thin:
             ql, rl = np.linalg.qr(np.column_stack((self.left, z.T)))
             qr, rr = np.linalg.qr(np.column_stack((self.right, -rate * error.T)))
-            core = rl @ rr.T
-        else:
-            core = self.left @ self.right.T - rate * (z.T @ error)
+            return self._compress(rl @ rr.T, ql, qr)
+        return self._compress(self.left @ self.right.T - rate * (z.T @ error))
+
+    def _compress(
+        self, core: Array, ql: Array | None = None, qr: Array | None = None
+    ) -> Factors:
         if not np.isfinite(core).all():
             raise FloatingPointError("Nonfinite rank proposal")
         u, s, vt = np.linalg.svd(core, full_matrices=False)
@@ -217,16 +234,30 @@ class Factors(Latent):
             return self.scaled(0)
         cumulative = np.cumsum((s / s[0]) ** 2)
         target = self.spec.rank_energy * cumulative[-1]
-        cap = max(1, int(d * self.spec.rank_budget / 2))
+        cap = max(1, int(self.spec.units * self.spec.rank_budget / 2))
         r = min(cap, int(np.searchsorted(cumulative, target)) + 1)
         left, right = u[:, :r].copy(), vt[:r].T * s[:r]
-        if thin:
+        if ql is not None and qr is not None:
             left, right = ql @ left, qr @ right
         return Factors(left, right, self.spec)
 
-    def direction(self, z: Array, error: Array, batch_size: int | None = None) -> Direction:
+    def direction(
+        self,
+        z: Array,
+        error: Array,
+        batch_size: int | None = None,
+        transform: Transform | None = None,
+    ) -> Direction:
         n = batch_size or len(z)
         if self.spec.rank == "auto":
+            if transform:
+                # The factor basis and rank change after SVD. Keep optimizer
+                # history in the fixed coordinates of the correction instead.
+                correction = self.left @ self.right.T
+                (g,) = transform((correction,), (z.T @ error / n,))
+                return Direction(
+                    sqrt(squared(g)), z @ g, lambda rate: self._compress(correction - rate * g)
+                )
             # Projected SGD can create a new direction from rank zero.
             if len(z) < self.spec.units:
                 h = ((z @ z.T) @ error) / n
@@ -238,6 +269,8 @@ class Factors(Latent):
 
         u, b = self.parameters
         gu, gb = z.T @ (error @ b) / n, error.T @ (z @ u) / n
+        if transform:
+            gu, gb = transform(self.parameters, (gu, gb))
         response = (z @ gu) @ b.T + (z @ u) @ gb.T
         return Direction(
             sqrt(squared(gu) + squared(gb)),

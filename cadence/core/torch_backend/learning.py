@@ -5,6 +5,7 @@ from math import isfinite, sqrt
 
 import torch
 
+from ...optimizers import _begin_step
 from ..numpy import rows
 from .inference import readout
 from .operations import product
@@ -23,7 +24,7 @@ def rate(response, drive, fraction, gradient, budget, eps, slope=0.0, curvature=
 
 
 @torch.no_grad()
-def update(layer, result, group):
+def update(layer, result, group, optimizer=None):
     plan, states = result.plan, result.states
     n = len(states[0])
 
@@ -70,13 +71,19 @@ def update(layer, result, group):
         )
 
     slope = curvature = 0.0
+    derivatives = {}
     if cfg.l1 or cfg.l2:
         before = before + penalty(params)
         for k in weights:
             derivative = cfg.l1 * params[k].sign() + cfg.l2 * params[k]
             step[k] = step[k] - derivative
-            slope = slope + n * (derivative * step[k]).sum()
-            curvature = curvature + n * cfg.l2 * step[k].square().sum()
+            derivatives[k] = derivative
+    proposal = _begin_step(optimizer, layer)
+    if proposal and cfg.w_lr:
+        step = proposal.task(params, step)
+    for k, derivative in derivatives.items():
+        slope = slope + n * (derivative * step[k]).sum()
+        curvature = curvature + n * cfg.l2 * step[k].square().sum()
 
     zero = z.new_zeros(())
     wn = norm(step) if step else zero
@@ -96,7 +103,9 @@ def update(layer, result, group):
         )
     vn = vr = zero
     if op is not None and cfg.v_lr:
-        vn, response, trial_v = op.direction(rows(source), rows(drive), n)
+        vn, response, trial_v = op.direction(
+            rows(source), rows(drive), n, proposal.latent if proposal else None
+        )
         vr = (
             rate(
                 response.reshape_as(error),
@@ -113,6 +122,10 @@ def update(layer, result, group):
     wn_value, vn_value, start, w_lr, v_lr = torch.stack((wn, vn, before, wr, vr)).tolist()
     if not all(map(isfinite, (wn_value, vn_value, start, w_lr, v_lr))):
         raise FloatingPointError("Nonfinite local gradient, objective or learning rate")
+    if proposal and proposal.state:
+        buffers = (buf for _, state in proposal.state.values() for buf in state)
+        if not torch.stack([torch.isfinite(buf).all() for buf in buffers]).all():
+            raise FloatingPointError("Nonfinite optimizer state")
     stats.w_grad_norm, stats.v_grad_norm = wn_value, vn_value
     stats.energy_before = stats.energy_after = start
     if cfg.clip_norm and wn_value > cfg.clip_norm:
@@ -152,6 +165,8 @@ def update(layer, result, group):
         if adaptive and end > start:
             continue
         layer.params, layer.latent = trial, candidate
+        if proposal:
+            layer.optimizer_state = proposal.state
         stats.w_lr, stats.v_lr, stats.energy_after = w_rate, v_rate, end
         signal = (start - end) / (start + cfg.epsilon) / 2**k
         break

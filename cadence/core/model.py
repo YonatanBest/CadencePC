@@ -16,6 +16,7 @@ from ..mechanisms.consolidation import fold
 from ..mechanisms.growth import widen
 from ..mechanisms.transfer import interfaces, transfer
 from ..operations.activations import Activation
+from ..optimizers import Optimizer
 from .config import (
     ConsolidationConfig,
     InferenceConfig,
@@ -54,6 +55,7 @@ class Cadence:
         inputs: Mapping[str, int | Shape] | None = None,
         nodes: Mapping[str, Node] | None = None,
         learning: LearningConfig = _LEARNING,
+        optimizer: Optimizer | None = None,
         loss: str | Loss | Mapping[str, str | Loss] = "mse",
         transfer: TransferConfig = _TRANSFER,
         consolidation: ConsolidationConfig = _CONSOLIDATION,
@@ -81,6 +83,8 @@ class Cadence:
             raise ValueError("Use either input_dim and layers or inputs and nodes")
         if prediction_mode not in ("one_pass", "multi_pass"):
             raise ValueError("Unknown prediction mode")
+        self._default_rates = (learning.w_lr, learning.v_lr)
+        self._optimizer = None
         self.training = training
         # Preserve the previous transfer_batch defaults for existing models.
         self.post_training = replace(prediction) if post_training is None else post_training
@@ -122,6 +126,8 @@ class Cadence:
         self.plan, self.layers = compile_graph(inputs, nodes, learning, transfer, rng, factors)
         if self._torch:
             self.layers = self._torch.bind(self.layers)
+        if optimizer is not None:
+            self.optimizer = optimizer
         heads = {self.plan.names[j] for j in self.plan.outputs}
         choices = dict(loss) if isinstance(loss, Mapping) else dict.fromkeys(heads, loss)
         if not choices.keys() <= heads:
@@ -138,6 +144,26 @@ class Cadence:
             if objective.logits and activation != "linear":
                 raise ValueError("Classification losses expect linear logits")
             self.losses[name] = objective
+
+    @property
+    def optimizer(self) -> Optimizer | None:
+        """Native optimizer for train_batch and fit. Reassignment resets its history."""
+        return self._optimizer
+
+    @optimizer.setter
+    def optimizer(self, optimizer: Optimizer | None) -> None:
+        if optimizer is not None and not isinstance(optimizer, Optimizer):
+            raise TypeError("optimizer must be a Cadence optimizer")
+        w_lr, v_lr = self._default_rates
+        if optimizer is not None:
+            w_lr = optimizer.lr
+            v_lr = w_lr if optimizer.v_lr is None else optimizer.v_lr
+        for group in self.plan.groups:
+            layer = self.layers[group[0]]
+            if layer.spec.learning is None:
+                layer.learning = replace(layer.learning, w_lr=w_lr, v_lr=v_lr)
+            layer.optimizer_state = {}
+        self._optimizer = optimizer
 
     @property
     def nodes(self) -> dict[str, BoundLayer]:
@@ -372,7 +398,7 @@ class Cadence:
                     layer = staged[i]
                     layer.operation = bound[i].operation
                     layer.loss = bound[i].loss
-                    update_task(layer, result, group)
+                    update_task(layer, result, group, self.optimizer)
                     layer.operation = self.layers[i].operation.after_batch(
                         self.plan.arguments(result.states, i)
                     )
@@ -463,3 +489,6 @@ class Cadence:
         """Widen widths[index] between batches. Zero selects input features."""
         grow = self._torch.widen if self._torch else widen
         self.plan = grow(self.plan, self.layers, index, width, self._train_rng)
+        # Widening can repack V's blocks as well as changing the dense shapes.
+        for layer in self.layers[max(0, index - 1) : index + 1]:
+            layer.optimizer_state = {}

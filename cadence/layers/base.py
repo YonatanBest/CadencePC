@@ -69,6 +69,7 @@ class BoundLayer:
             raise ValueError("Parameters must be nonempty and finite")
         self.latent = make_latent(spec, factor_rng)
         self.stats = Diagnostics()
+        self.optimizer_state = {}
         self.loss: Loss | None = None
 
     @property
@@ -165,4 +166,5 @@ class BoundLayer:
             p[...] = candidate.params[name]
         self.latent = candidate.latent
         self.stats = candidate.stats
+        self.optimizer_state = candidate.optimizer_state
         self.operation = candidate.operation

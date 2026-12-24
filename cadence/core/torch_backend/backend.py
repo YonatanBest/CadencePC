@@ -179,7 +179,7 @@ class TorchBackend:
             layer = staged[i]
             layer.operation = bound[i].operation
             layer.loss = bound[i].loss
-            update(layer, result, group)
+            update(layer, result, group, model.optimizer)
             layer.operation = model.layers[i].after_batch(
                 model.plan.arguments(result.states, i)
             )
