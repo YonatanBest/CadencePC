@@ -55,8 +55,11 @@ class LocalGraph:
         return self._add(EmbeddingState(ids, token, position, gain))
 
     @torch.no_grad()
-    def residual_group(self, group, value, norm=None, gain=None):
-        return self._add(GroupState(group, value, norm, gain))
+    def residual_group(self, group, value, norm=None, gain=None, *, residual_parent=None):
+        """Optionally connect a preceding state through a direct unit skip."""
+        if residual_parent is not None and residual_parent not in self.states:
+            raise ValueError("Residual parent must belong to this graph")
+        return self._add(GroupState(group, value, norm, gain, residual_parent))
 
     @torch.no_grad()
     def linear(self, parent, layer, activation="linear", gain=None, dropout=None):

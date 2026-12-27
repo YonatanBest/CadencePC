@@ -27,9 +27,10 @@ class ResidualGroup:
         self.embeddings = []
 
     @torch.no_grad()
-    def embedding(self, ids, token, position):
+    def embedding(self, ids, token, position=None):
         self.embeddings.append((ids, token.weight, position))
-        return token(ids) + position[: ids.shape[1]]
+        value = token(ids)
+        return value if position is None else value + position[: ids.shape[1]]
 
     @torch.no_grad()
     def normalize(self, x, layer):
@@ -63,10 +64,11 @@ class ResidualGroup:
         for ids, table, position in self.embeddings:
             words = torch.zeros_like(table)
             words.index_add_(0, ids.flatten(), rows(error))
-            pos = torch.zeros_like(position)
-            pos[: ids.shape[1]] = error.sum(0)
             yield table, words
-            yield position, pos
+            if position is not None:
+                pos = torch.zeros_like(position)
+                pos[: ids.shape[1]] = error.sum(0)
+                yield position, pos
         for layer, x, mask in self.writes:
             delta = rows(error * mask)
             yield layer.weight, delta.T @ rows(x)
@@ -90,15 +92,28 @@ class ResidualGroup:
 class GroupState(State):
     """The output of a residual group is a single adjustable PC state."""
 
-    def __init__(self, group, value, norm, gain):
+    def __init__(self, group, value, norm, gain, residual_parent=None):
         if type(group) is not ResidualGroup:
             raise TypeError("Expected explicit residual learning rules")
+        if residual_parent is not None and (
+            norm is not None or value.shape != residual_parent.initial.shape
+        ):
+            raise ValueError("A residual parent requires an unnormalized identity path")
         self.group = group
         self.norm = norm
         if norm is not None:
             self.normalized = F.layer_norm(value, norm.normalized_shape, eps=norm.eps)
             value = norm(value)
-        super().__init__((), value, gain)
+        parents = () if residual_parent is None else (residual_parent,)
+        super().__init__(parents, value, gain)
+
+    def refresh(self, displacement):
+        # Only the identity skip carries messages between groups. Branch
+        # features stay fixed at their feedforward values during relaxation.
+        self.change = displacement
+
+    def feedback(self):
+        self.messages = (self.error,)
 
     def learn(self):
         if self.norm is not None:

@@ -95,3 +95,36 @@ class GroupedLocalTests(unittest.TestCase):
         for index in (1, 2):
             torch.testing.assert_close(a[index], b[index])
         self.assertFalse(torch.equal(a[3][0], b[3][0]))
+
+    def test_residual_groups_pass_only_identity_feedback(self):
+        head = nn.Linear(4, 3)
+        for rounds in (1, 2):
+            graph = LocalGraph()
+            group = ResidualGroup()
+            first = graph.residual_group(group, group.embedding(self.ids, self.token))
+            second = graph.residual_group(
+                ResidualGroup(), first.initial + 0.5, residual_parent=first
+            )
+            directions, _, _, _ = graph.solve(
+                self.ids, head, [(self.token.weight,)], fixed_rounds=rounds
+            )
+            expected = torch.zeros_like(self.token.weight)
+            if rounds == 2:
+                signal = torch.nn.functional.one_hot(self.ids, 3) - head(
+                    second.initial
+                ).softmax(-1)
+                expected.index_add_(0, self.ids.flatten(), (signal @ head.weight).flatten(0, 1))
+                expected /= self.ids.numel()
+                self.assertTrue(expected.any())
+            torch.testing.assert_close(directions[0][0], expected)
+
+    def test_identity_feedback_requires_a_matching_parent(self):
+        graph = LocalGraph()
+        parent = graph.residual_group(ResidualGroup(), self.token(self.ids))
+        for target, x, norm in (
+            (LocalGraph(), parent.initial, None),
+            (graph, parent.initial[..., :1], None),
+            (graph, parent.initial, self.norm),
+        ):
+            with self.assertRaises(ValueError):
+                target.residual_group(ResidualGroup(), x, norm, residual_parent=parent)
