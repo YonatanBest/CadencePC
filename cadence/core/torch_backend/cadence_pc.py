@@ -46,8 +46,11 @@ class CadencePC:
         for gain, weight in self.model.transfer_pairs():
             transfer_gain(gain, weight)
 
+    @torch.inference_mode()
     def step(self, x, y):
         """Train on one batch and return the round count and largest residual."""
         directions, gains, rounds, residual = self.model.local_directions(x, y)
+        if not torch.isfinite(residual):
+            raise FloatingPointError("Non-finite PC residual before learning")
         self.update(directions, gains)
         return rounds, residual

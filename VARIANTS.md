@@ -8,6 +8,7 @@ A variant describes a choice about part of that process. A model can be grouped,
 | --- | --- |
 | Which predictions depend on each other? | [Graph structure](#graph-structure) |
 | Where can states adjust independently? | [Grouped and stage-wise prediction](#grouped-and-stage-wise-prediction) |
+| How far can a derivative reach? | [Local derivatives and feedback](#local-derivatives-and-feedback) |
 | How does a state enter its local error? | [Latent transformations](#latent-transformations) |
 | How do states and parameters change? | [Relaxation and local learning](#relaxation-and-local-learning) |
 | Where does a learned correction reside? | [Transfer and consolidation](#transfer-and-consolidation) |
@@ -23,7 +24,7 @@ Both chains and branching graphs can use grouped or stage-wise prediction. Graph
 
 ## Grouped and stage-wise prediction
 
-**Grouped CadencePC** treats several operations as one predictor. The group has a local error at its output. Internal values are computed as part of the group’s prediction, and that error guides learning throughout the group. The operations and activation functions inside a group can vary independently of the grouping.
+**Grouped prediction** treats several operations as one predictor. The group has a local error at its output. Its internal values follow directly from the inputs and parameters. Grouping leaves the choice of activation function open.
 
 **Stage-wise CadencePC** gives each stage its own predictive state and local error. An intermediate state can move away from the value predicted by the preceding stage in response to feedback from the next stage.
 
@@ -34,7 +35,15 @@ Consider two operations, $f$ followed by $g$, acting on an input $x$.
 | Grouped | The group predicts $g(f(x))$. The intermediate value $f(x)$ follows directly from the input and the current parameters. |
 | Stage-wise | The first stage predicts a state $h$ from $f(x)$. The second predicts $g(h)$. During inference, $h$ can adjust to help the second stage while staying close to the first stage’s prediction. |
 
-The same operations can therefore give the same initial prediction but learn differently. Grouping leaves fewer states to adjust and gives each local error a wider scope. Finer boundaries give intermediate states more freedom and require more local errors to be coordinated. A model can mix both choices by grouping some operations and keeping others separate.
+The two designs can give the same initial prediction and still learn differently. If $h$ starts at $f(x)$, both predict $g(f(x))$. During relaxation, only the stage-wise design lets $h$ move independently.
+
+## Local derivatives and feedback
+
+Grouping determines where a model has adjustable states. A separate choice determines how it computes derivatives. **CadencePC’s local trainer limits automatic differentiation to one operation at a time**, even within a group.
+
+For example, suppose a predictor computes $a = Wx$ and applies an activation $\phi(a)$. To find the slope $\phi'(a)$, the trainer takes a detached copy of $a$ and differentiates only $\phi$ at that value. The derivative calculation stops at $a$. The predictor then uses the slope, its own prediction error, and its input $x$ to form a local weight update.
+
+When two trainable stages need to exchange feedback, the local trainer places a predictive state between them. It never backpropagates the output error through the combined function $g(f(x))$.
 
 ## Latent transformations
 
@@ -62,6 +71,8 @@ Grouping operations and grouping features are separate choices. A grouped predic
 ## Relaxation and local learning
 
 **Relaxation** adjusts the free states while holding the parameters fixed. During supervised training, the input and supplied targets also stay fixed. Each hidden state balances the prediction it receives with the feedback it gets from predictions that depend on it.
+
+In **synchronous relaxation**, every state computes its proposed change from the same snapshot. The trainer applies the changes together. If three states form a chain $a \to b \to c$, new feedback from $c$ can change $b$ in one round and reach $a$ in the next. This lets distant states influence each other without differentiating through earlier rounds.
 
 - **Fixed-duration inference** gives each input a predetermined number of adjustment steps.
 - **Adaptive inference** uses the progress of relaxation to decide when to stop. Inputs that settle quickly can finish earlier.

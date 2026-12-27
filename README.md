@@ -12,7 +12,7 @@ A hidden state plays two roles. It receives a prediction from earlier nodes and 
 
 During supervised training, CadencePC holds the inputs and targets fixed while the hidden states adjust. Learning then uses the inferred states and local errors to update each node’s parameters. When several nodes share parameters, CadencePC combines their contributions before applying the update.
 
-The learning rule operates on the inferred states directly. It does not need to differentiate through the history of relaxation steps.
+In CadencePC’s [local learning design](VARIANTS.md#local-derivatives-and-feedback), a predictor can use the derivative of a single operation, such as the slope of an activation. Feedback travels between neighboring states as they relax. The trainer never backpropagates a loss through a group of operations or through the history of relaxation.
 
 ## Latent transformations
 

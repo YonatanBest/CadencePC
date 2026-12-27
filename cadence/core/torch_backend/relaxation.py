@@ -1,178 +1,246 @@
-"""Synchronous scaled-state relaxation for chains of predictors with linear classification heads."""
+"""Synchronous predictive coding with explicit neighbor messages and local updates."""
 
 import torch
-from torch.nn import functional as F
+from torch import nn
 
-from ...operations.torch_activations import relu_change
+from ...operations.torch_activations import Activation
+from .local import (
+    AttentionLayout,
+    ConcatState,
+    EmbeddingState,
+    GateState,
+    Input,
+    LinearState,
+    MixState,
+    NormState,
+    ProbabilityState,
+    SumState,
+    rows,
+)
 
 
 def classification_signal(logits, labels):
-    """Negative gradient of summed cross-entropy for integer labels."""
     signal = -logits.softmax(-1)
     index = labels.unsqueeze(-1)
     return signal.scatter_add_(-1, index, torch.ones_like(index, dtype=logits.dtype))
 
 
 @torch.no_grad()
-def relu_head_directions(
-    x, y, *, encoder, encoder_params, hidden, readout, gains, cap=30, tolerance=1e-3
-):
-    """Relax an arbitrary encoder followed by a ReLU projection and linear readout."""
-    v1, v2 = gains
-    with torch.enable_grad():
-        prediction = encoder(x).flatten(0, -2)
-    h1 = prediction.detach()
-    target = y.reshape(-1)
-    n = target.numel()
-    u2 = hidden.weight / v1
-    u3 = readout.weight / v2
-    beta = 0.2**2 / u2.square().sum().clamp_min(1e-12)
-    s2 = 0.2**2 / u3.square().sum().clamp_min(1e-12)
-    s1 = beta * s2
-    r2 = F.linear(h1, u2, hidden.bias)
-    h2 = r2.relu()
-    a = r2 / s2
-    q1, q2 = torch.zeros_like(h1), torch.zeros_like(h2)
-    changed1 = changed2 = True
-    # Re-evaluate affected signals after each simultaneous commit, including at cap.
-    for rounds in range(cap + 1):
-        if changed1:
-            u = beta * F.linear(q1, u2)
-            c, gate = relu_change(a, u)
-        if changed2:
-            logits = F.linear(h2 + s2 * q2, u3, readout.bias)
-            delta3 = classification_signal(logits, target)
-            feedback = delta3 @ u3
-        eps2 = q2 - c
-        delta2 = eps2 * gate
-        next1, next2 = delta2 @ u2, c + feedback
-        residual = torch.stack(
-            [
-                (new - old).norm() / old.norm().clamp_min(1e-10)
-                for new, old in ((next1, q1), (next2, q2))
-            ]
-        )
-        changed1, changed2 = (residual > tolerance).tolist()
-        if not (changed1 or changed2) or rounds == cap:
-            break
-        if changed1:
-            q1 = next1
-        if changed2:
-            q2 = next2
-
-    z1 = (h1 + s1 * q1) / v1
-    z2 = (h2 + s2 * q2) / v2
-    # Only the first predictor's local vector-Jacobian product uses autograd.
-    directions = (
-        torch.autograd.grad(prediction, encoder_params, q1 / n),
-        (delta2.T @ z1 / n, delta2.mean(0)),
-        (delta3.T @ z2 / n, delta3.mean(0)),
-    )
-    gain_grads = ((v1, (z1 * q1).mean(0)), (v2, (z2 * eps2).mean(0)))
-    return directions, gain_grads, rounds, residual.max()
-
-
-@torch.no_grad()
 def precision_ratios(weights, gains, *, coupling=0.05, readout_coupling=0.2):
-    """Frobenius proxies for nonlinear edges with a linear readout."""
+    """Inverse precision ratios for callers supplying a linear chain."""
     sizes = torch.stack(
         [
             sum((layer.weight / v).square().sum() for layer in consumers)
             for consumers, v in zip(weights, gains, strict=True)
         ]
     )
-    # Leave extra margin on nonlinear edges for normalization and attention.
     budgets = sizes.new_full(sizes.shape, coupling)
     budgets[-1] = readout_coupling
     return budgets.square() / sizes.clamp_min(1.0)
 
 
-@torch.no_grad()
-def chain_directions(x, y, *, predictors, gains, readout, groups, beta, cap=30, tolerance=1e-3):
-    """Relax a chain with one feature gain and inverse precision ratio per stage.
+class LocalGraph:
+    """One forward initialization per batch. Each state is a derivative boundary."""
 
-    Predictors operate on (..., features) tensors. Each input is detached from its
-    parent. Group each parameter once, even when several predictors use it.
-    """
-    n = len(gains)
-    if not n or len(predictors) != n or len(beta) != n:
-        raise ValueError("Each predictor needs a gain and a precision ratio")
-    # Keep the ratios explicitly even if a deep state's inverse precision underflows.
-    scales = beta.flip(0).cumprod(0).flip(0)
-    inputs, outputs, reference = [], [], []
-    residual = gains[0].new_zeros(n)
-    value = x
-    for i, fn in enumerate(predictors):
-        inputs.append(value)
-        with torch.enable_grad():
-            outputs.append(fn(value))
-        reference.append(outputs[-1].detach())
-        value = (reference[-1] / gains[i]).requires_grad_()
+    def __init__(self):
+        self.states = []
 
-    q = [torch.zeros_like(h) for h in reference]
-    change = list(q)
-    errors = list(q)
-    feedback = list(q)
-    changed = set()
-    dirty = {n - 1}
-    for rounds in range(cap + 1):
-        # A new parent changes its child's prediction and local Jacobian.
-        for i in changed:
-            if i + 1 == n:
-                continue
-            j = i + 1
-            base = reference[i] / gains[i]
-            direction = q[i] / gains[i]
-            displacement = scales[i] * direction
-            # Midpoint directional derivative approximates the scaled prediction
-            # change without subtracting two nearly equal floating point values.
-            _, tangent = torch.func.jvp(
-                predictors[j], (base + 0.5 * displacement,), (direction,)
-            )
-            change[j] = beta[i] * tangent
-            inputs[j] = (base + displacement).requires_grad_()
-            with torch.enable_grad():
-                outputs[j] = predictors[j](inputs[j])
-            dirty.add(j)
+    def _add(self, state):
+        self.states.append(state)
+        return state
 
-        last = n - 1
-        if rounds == 0 or last in changed:
-            z = (reference[last] + scales[last] * q[last]) / gains[last]
-            with torch.enable_grad():
-                logits = readout(z)
-            task = classification_signal(logits, y)
-            feedback[last] = (task @ readout.weight) / gains[last]
+    @torch.no_grad()
+    def embedding(self, ids, token, position, gain=None):
+        return self._add(EmbeddingState(ids, token, position, gain))
 
-        pending = set(dirty)
-        for i in dirty:
-            errors[i] = q[i] - change[i]
-            if i:
-                (product,) = torch.autograd.grad(
-                    outputs[i], inputs[i], errors[i], retain_graph=True
+    @torch.no_grad()
+    def linear(self, parent, layer, activation="linear", gain=None, dropout=None):
+        if torch.is_tensor(parent):
+            parent = Input((), parent)
+        if type(layer) is not nn.Linear:
+            raise TypeError("A local linear state requires a single nn.Linear")
+        return self._add(LinearState(parent, layer, activation, gain, dropout))
+
+    @torch.no_grad()
+    def norm(self, parent, layer, gain=None):
+        return self._add(NormState(parent, layer, gain))
+
+    @torch.no_grad()
+    def add(self, left, right, gain=None):
+        return self._add(SumState(left, right, gain))
+
+    @torch.no_grad()
+    def gate(self, parent, name):
+        return self._add(GateState(parent, name))
+
+    @torch.no_grad()
+    def concat(self, *parts):
+        return self._add(ConcatState(*parts))
+
+    @torch.no_grad()
+    def attention(self, qkv, heads, *, rotary=None, reference=False, gain=None):
+        layout = AttentionLayout(heads, rotary, reference)
+        probs = self._add(ProbabilityState(qkv, layout))
+        return self._add(MixState(probs, qkv, layout, gain))
+
+    def _precision(self, readout, coupling, beta):
+        # Only scalar precisions travel in reverse topological order. Log-space
+        # keeps adjacent ratios representable even for extremely deep chains.
+        last = self.states[-1]
+        if beta is None:
+            w = readout.weight
+            if last.gain is not None:
+                w = w / last.gain
+            last.log_p = (w.square().sum().clamp_min(1e-12) / coupling**2).log().double()
+            for parent in reversed(self.states[:-1]):
+                if not parent.children:
+                    raise ValueError("Every predictive state must connect to the readout")
+                terms = []
+                for child, port in parent.children:
+                    size = child.cost(port)
+                    if parent.gain is not None and not isinstance(child, LinearState):
+                        size = size / parent.gain.amin().square()
+                    factor = size.clamp_min(1e-12) * len(child.parents) / coupling**2
+                    terms.append(child.log_p + factor.log().double())
+                parent.log_p = (
+                    terms[0] if len(terms) == 1 else torch.logsumexp(torch.stack(terms), 0)
                 )
-                feedback[i - 1] = product / gains[i - 1]
-                pending.add(i - 1)
+        else:
+            if len(beta) != len(self.states):
+                raise ValueError("Need one precision ratio per state")
+            logs = -beta.double().log().flip(0).cumsum(0).flip(0)
+            for state, p in zip(self.states, logs.unbind(), strict=True):
+                state.log_p = p
+        for node in self.states:
+            node.scale = (-node.log_p).exp().to(node.ref.dtype)
+            node.ratios = [
+                (node.log_p - p.log_p).exp().to(node.ref.dtype)
+                for p in node.parents
+                if not isinstance(p, Input)
+            ]
 
-        proposals = {i: change[i] + feedback[i] for i in pending}
-        for i, new in proposals.items():
-            residual[i] = (new - q[i]).norm() / q[i].norm().clamp_min(1e-10)
-        changed = {i for i, active in enumerate((residual > tolerance).tolist()) if active}
-        if not changed or rounds == cap:
-            break
-        for i in changed:
-            q[i] = proposals[i]
-        dirty = changed.copy()
+    @torch.inference_mode()
+    def solve(
+        self, labels, readout, groups, *, cap=None, tolerance=1e-3, coupling=0.2, beta=None
+    ):
+        if not self.states or type(readout) is not nn.Linear:
+            raise ValueError("A local graph needs states and a linear readout")
+        if hasattr(self.states[0], "scale"):
+            raise RuntimeError("Build a fresh local graph for each batch")
+        if cap is None:
+            cap = max(30, 2 * len(self.states))
+        if cap < 0 or tolerance < 0 or coupling <= 0:
+            raise ValueError("Invalid relaxation settings")
+        self._precision(readout, coupling, beta)
+        last = self.states[-1]
+        if labels.shape != last.ref.shape[:-1]:
+            raise ValueError("Expected one integer target per prediction")
+        # All hidden errors vanish at initialization. Only the classifier can
+        # send a message in round zero. Reuse unchanged messages across rounds.
+        changed = []
+        cached = {node: last.ref.new_zeros(()) for node in self.states}
+        for rounds in range(cap + 1):
+            refresh = {child for p in changed for child, _ in p.children}
+            dirty = set(changed) | refresh
+            pending = set(dirty)
+            for node in refresh:
+                node.refresh(
+                    *(
+                        ratio * p.displacement()
+                        for ratio, p in zip(node.ratios, node.parents, strict=True)
+                    )
+                )
+            for node in dirty:
+                node.error = node.q - node.change
+                if node.parents:
+                    node.feedback()
+                    pending.update(p for p in node.parents if not isinstance(p, Input))
+            if rounds == 0 or last in dirty:
+                task = classification_signal(readout(last.value), labels)
+                output_message = task @ readout.weight
+                pending.add(last)
+            proposals = []
+            residuals = []
+            for node in self.states:
+                if node not in pending:
+                    continue
+                message = (
+                    output_message
+                    if node is last
+                    else sum(child.messages[port] for child, port in node.children)
+                )
+                if node.gain is not None:
+                    message = message / node.gain
+                proposal = node.change + message
+                proposals.append((node, proposal))
+                cached[node] = (proposal - node.q).norm() / node.q.norm().clamp_min(1e-10)
+                residuals.append(cached[node])
+            residual = torch.stack(residuals)
+            # No accepted state becomes visible until all proposals were computed.
+            active = (residual > tolerance).tolist()
+            if rounds == cap or not any(active):
+                break
+            changed = []
+            for (node, proposal), accept in zip(proposals, active, strict=True):
+                if accept:
+                    node.commit(proposal)
+                    changed.append(node)
 
-    # Accumulate shared parameter contributions across detached local graphs.
-    groups = tuple(tuple(group) for group in groups)
-    params = [p for group in groups for p in group]
-    grads = torch.autograd.grad(
-        outputs + [logits], params, [e / y.numel() for e in (*errors, task)]
+        # One local correlation per parameter use. Shared weights accumulate
+        # contributions, with all states and parameters held fixed throughout.
+        n = labels.numel()
+        totals = {}
+        gain_grads = []
+        for node in self.states:
+            if node.gain is not None:
+                gain_grads.append((node.gain, rows(node.value * node.error).mean(0)))
+            if isinstance(node, LinearState) and not hasattr(node, "delta"):
+                continue
+            for p, direction in node.learn():
+                totals[p] = totals[p] + direction if p in totals else direction
+        totals[readout.weight] = totals.get(readout.weight, 0) + rows(task).T @ rows(last.value)
+        if readout.bias is not None:
+            totals[readout.bias] = totals.get(readout.bias, 0) + rows(task).sum(0)
+        directions = [
+            tuple(totals[p] / n if p in totals else torch.zeros_like(p) for p in group)
+            for group in groups
+        ]
+        return directions, gain_grads, rounds, torch.stack(list(cached.values())).max()
+
+
+def _affine(predictor):
+    if type(predictor) is nn.Linear:
+        return predictor, "linear"
+    if (
+        type(predictor) is nn.Sequential
+        and len(predictor) == 2
+        and type(predictor[0]) is nn.Linear
+        and isinstance(predictor[1], Activation)
+    ):
+        return predictor[0], predictor[1].name
+    raise TypeError(
+        "Opaque predictors are unsupported. Give each operation a LocalGraph state."
     )
-    by_parameter = dict(zip(params, grads, strict=True))
-    directions = [tuple(by_parameter[p] for p in group) for group in groups]
-    gain_grads = [
-        (v, (((reference[i] + scales[i] * q[i]) / v) * errors[i]).flatten(0, -2).mean(0))
-        for i, v in enumerate(gains)
-    ]
-    return directions, gain_grads, rounds, residual.max()
+
+
+@torch.inference_mode()
+def chain_directions(x, y, *, predictors, gains, readout, groups, beta, cap=30, tolerance=1e-3):
+    graph = LocalGraph()
+    state = x
+    for predictor, v in zip(predictors, gains, strict=True):
+        layer, name = _affine(predictor)
+        state = graph.linear(state, layer, name, gain=v)
+    return graph.solve(y, readout, groups, beta=beta, cap=cap, tolerance=tolerance)
+
+
+@torch.inference_mode()
+def relu_head_directions(
+    x, y, *, encoder, encoder_params, hidden, readout, gains, cap=30, tolerance=1e-3
+):
+    """Two explicit affine predictors. An opaque encoder cannot run here."""
+    layer, name = _affine(encoder)
+    graph = LocalGraph()
+    first = graph.linear(x, layer, name, gain=gains[0])
+    graph.linear(first, hidden, "relu", gain=gains[1])
+    groups = [encoder_params, hidden.parameters(), readout.parameters()]
+    return graph.solve(y, readout, groups, cap=cap, tolerance=tolerance)
