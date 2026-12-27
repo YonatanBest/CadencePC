@@ -8,6 +8,14 @@ from ..core.config import check_count
 from ..core.numpy import Operation, single_input
 
 
+def add_positions(x, positions):
+    """Add the prefix of a learned position table to a sequence of embeddings."""
+    length = x.shape[-2]
+    if length > positions.shape[0] or x.shape[-1] != positions.shape[-1]:
+        raise ValueError("The position table must cover the sequence length and feature width")
+    return x + positions[:length]
+
+
 @dataclass(frozen=True)
 class Embedding(Operation):
     """Token IDs are discrete. Only the lookup table is differentiable."""
@@ -64,7 +72,7 @@ class PositionalEncoding(Operation):
     def forward(self, inputs, params):
         x = inputs[0]
         if self.learned:
-            return x + params["positions"]
+            return add_positions(x, params["positions"])
         length, width = x.shape[1:]
         angles = np.arange(length)[:, None] / (10000 ** (np.arange(0, width, 2) / width))
         positions = np.empty((length, width))

@@ -12,6 +12,42 @@ from ..core.torch import TorchOperation
 from .dropout import inverted_mask
 
 
+def multi_head_attention(
+    query, key, value, heads, *, causal=False, dropout_mask=None, fused=False
+):
+    """Attend over projected (batch, time, width) tensors and merge the heads.
+
+    Leave fused off for local forward-mode derivatives or a fixed dropout mask.
+    Query length can differ from key/value length for cross-attention.
+    """
+    import torch
+
+    check_count("heads", heads)
+    if query.ndim != 3 or key.ndim != 3 or value.ndim != 3:
+        raise ValueError("Attention expects (batch, time, width) tensors")
+    batch, length, width = query.shape
+    if width % heads or key.shape != value.shape or key.shape != (batch, key.shape[1], width):
+        raise ValueError("Incompatible attention dimensions or head count")
+    size = width // heads
+
+    def split(x):
+        return x.reshape(batch, x.shape[1], heads, size).transpose(1, 2)
+
+    q, k, v = map(split, (query, key, value))
+    if fused and dropout_mask is None:
+        result = torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=causal)
+    else:
+        scores = (q @ k.transpose(-2, -1)) / sqrt(size)
+        if causal:
+            future = torch.ones(scores.shape[-2:], device=query.device, dtype=torch.bool)
+            scores = scores.masked_fill(future.triu(1), -torch.inf)
+        weights = scores.softmax(dim=-1)
+        if dropout_mask is not None:
+            weights = weights * dropout_mask
+        result = weights @ v
+    return result.transpose(1, 2).reshape(batch, length, width)
+
+
 @dataclass(frozen=True)
 class SelfAttention(TorchOperation):
     """Infer the model width from the feature dimension."""
@@ -60,24 +96,18 @@ class SelfAttention(TorchOperation):
     def _attend(self, query, key, value, params):
         import torch
 
-        b, t, d = query.shape
-        k = d // self.heads
-
-        def project(x, name):
-            return (x @ params[name]).reshape(b, x.shape[1], self.heads, k).transpose(1, 2)
-
-        scores = (project(query, "query") @ project(key, "key").transpose(-2, -1)) / sqrt(k)
-        if self.causal:
-            future = torch.ones((t, key.shape[1]), device=query.device, dtype=torch.bool).triu(
-                1
-            )
-            scores = scores.masked_fill(future, -torch.inf)
-        weights = scores.softmax(dim=-1)
-        if self._mask is not None:
-            mask = self._mask if torch.is_tensor(self._mask) else self._tensor(self._mask)
-            weights = weights * mask
-        heads = weights @ project(value, "value")
-        return heads.transpose(1, 2).reshape(b, t, d) @ params["output"]
+        mask = self._mask
+        if mask is not None and not torch.is_tensor(mask):
+            mask = self._tensor(mask)
+        context = multi_head_attention(
+            query @ params["query"],
+            key @ params["key"],
+            value @ params["value"],
+            self.heads,
+            causal=self.causal,
+            dropout_mask=mask,
+        )
+        return context @ params["output"]
 
 
 @dataclass(frozen=True)

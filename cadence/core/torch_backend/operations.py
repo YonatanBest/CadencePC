@@ -15,7 +15,7 @@ from ...layers.regularization import SpectralNorm, WeightNorm
 from ...layers.spiking import LIF
 from ...layers.upsampling import Upsample2D
 from ...operations.activations import GLU, Activation, PReLU
-from ...operations.embedding import Embedding, PositionalEncoding
+from ...operations.embedding import Embedding, PositionalEncoding, add_positions
 from ...operations.normalization import BatchNorm, GroupNorm, InstanceNorm, LayerNorm, RMSNorm
 from ...operations.tensor import (
     Add,
@@ -28,20 +28,11 @@ from ...operations.tensor import (
     Select,
     Stack,
 )
+from ...operations.torch_activations import activation
+from ...operations.torch_normalization import rms_norm
 from ..numpy import rows
 from ..torch import TorchOperation
 from .latent import Latent
-
-
-def activation(name, x):
-    if name == "linear":
-        return x
-    if name in ("softmax", "log_softmax"):
-        return getattr(F, name)(x, dim=-1)
-    name = {"hard_sigmoid": "hardsigmoid", "hard_swish": "hardswish", "swish": "silu"}.get(
-        name, name
-    )
-    return getattr(F, name)(x)
 
 
 def product(name, raw, h, v, transpose=True):
@@ -133,7 +124,7 @@ def normalize(op, x, p):
         var = x.new_ones(()) if op.running_var is None else op.running_var
         h = (x - mean) * torch.rsqrt(var + op.epsilon)
     elif isinstance(op, RMSNorm):
-        h = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + op.epsilon)
+        h = rms_norm(x, op.epsilon)
     else:
         a = x
         axes = (-1,)
@@ -185,7 +176,7 @@ def compute(op, inputs, p):
         return F.embedding(x.long(), p["table"])
     if isinstance(op, PositionalEncoding):
         if op.learned:
-            return x + p["positions"]
+            return add_positions(x, p["positions"])
         t, d = x.shape[1:]
         freq = torch.arange(0, d, 2, device=x.device, dtype=x.dtype)
         angles = torch.arange(t, device=x.device, dtype=x.dtype)[:, None] / (
