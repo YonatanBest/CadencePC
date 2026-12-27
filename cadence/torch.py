@@ -1,6 +1,7 @@
 """Optional PyTorch building blocks for composing custom Cadence predictors."""
 
 from .core.torch_backend.cadence_pc import CadencePC
+from .core.torch_backend.grouped import ResidualGroup
 from .core.torch_backend.relaxation import (
     LocalGraph,
     chain_directions,
@@ -19,6 +20,7 @@ __all__ = [
     "CadencePC",
     "LocalGraph",
     "RMSNorm",
+    "ResidualGroup",
     "RotaryEmbedding",
     "activation",
     "add_positions",

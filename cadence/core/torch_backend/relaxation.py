@@ -4,6 +4,7 @@ import torch
 from torch import nn
 
 from ...operations.torch_activations import Activation
+from .grouped import GroupState
 from .local import (
     AttentionLayout,
     ConcatState,
@@ -52,6 +53,10 @@ class LocalGraph:
     @torch.no_grad()
     def embedding(self, ids, token, position, gain=None):
         return self._add(EmbeddingState(ids, token, position, gain))
+
+    @torch.no_grad()
+    def residual_group(self, group, value, norm=None, gain=None):
+        return self._add(GroupState(group, value, norm, gain))
 
     @torch.no_grad()
     def linear(self, parent, layer, activation="linear", gain=None, dropout=None):
@@ -121,12 +126,25 @@ class LocalGraph:
 
     @torch.inference_mode()
     def solve(
-        self, labels, readout, groups, *, cap=None, tolerance=1e-3, coupling=0.2, beta=None
+        self,
+        labels,
+        readout,
+        groups,
+        *,
+        cap=None,
+        tolerance=1e-3,
+        coupling=0.2,
+        beta=None,
+        fixed_rounds=None,
     ):
         if not self.states or type(readout) is not nn.Linear:
             raise ValueError("A local graph needs states and a linear readout")
         if hasattr(self.states[0], "scale"):
             raise RuntimeError("Build a fresh local graph for each batch")
+        if fixed_rounds is not None:
+            if type(fixed_rounds) is not int or fixed_rounds < 1 or cap is not None:
+                raise ValueError("Use either positive fixed_rounds or an adaptive cap")
+            cap = fixed_rounds
         if cap is None:
             cap = max(30, 2 * len(self.states))
         if cap < 0 or tolerance < 0 or coupling <= 0:
@@ -177,9 +195,16 @@ class LocalGraph:
                 residuals.append(cached[node])
             residual = torch.stack(residuals)
             # No accepted state becomes visible until all proposals were computed.
-            active = (residual > tolerance).tolist()
-            if rounds == cap or not any(active):
+            if rounds == cap:
                 break
+            if fixed_rounds is None:
+                active = (residual > tolerance).tolist()
+                if not any(active):
+                    break
+            else:
+                # Commit exactly the requested number of synchronous rounds.
+                # The final evaluation measures the remaining residual only.
+                active = [True] * len(proposals)
             changed = []
             for (node, proposal), accept in zip(proposals, active, strict=True):
                 if accept:
