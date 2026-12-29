@@ -4,20 +4,28 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from .group_learning import autograd_prediction, linear_directions
 from .local import State, rows
 
 
 class ResidualGroup:
-    """Record a single forward pass. No differentiation through the group.
+    """Record the predictions of a single group for one batch.
 
-    Embeddings and branch outputs all write directly into the residual sum.
-    They use the group's error in those coordinates (identity feedback).
-    Internal features use a local subspace learning rule, without the label,
-    the group error, or any downstream weight. Normalizers regulate moments.
-    Build a fresh group per batch, and run its forward pass in inference mode.
+    Oja and frozen features keep the original identity-skip inference.
+    Prediction-error branches use their own output error to learn all their
+    parameters after relaxation. Derivatives never leave the branch.
     """
 
-    def __init__(self, local_rate=0.01):
+    def __init__(self, local_rate=0.01, *, learning_rule="oja", derivative="analytical"):
+        if learning_rule not in ("oja", "prediction_error", "frozen"):
+            raise ValueError("Expected oja, prediction_error or frozen")
+        if derivative not in ("analytical", "local_autograd"):
+            raise ValueError("Expected analytical or local_autograd")
+        if derivative == "local_autograd" and learning_rule != "prediction_error":
+            raise ValueError("local_autograd requires prediction_error")
+        self.learning_rule = learning_rule
+        self.derivative = derivative
+        self._directions = []
         if local_rate <= 0:
             raise ValueError("Expected a positive relative feature learning rate")
         self.local_rate = local_rate
@@ -27,6 +35,27 @@ class ResidualGroup:
         self.embeddings = []
 
     @torch.no_grad()
+    def predict(self, module, *inputs):
+        """One additive contribution to the group prediction.
+
+        An analytical module implements local_prediction(*inputs) returning
+        (prediction, directions). directions(error) yields (parameter, update)
+        pairs before reduction. A local_autograd module needs only forward().
+        """
+        if self.learning_rule != "prediction_error":
+            raise ValueError("Use prediction_error for an explicit group predictor")
+        if self.derivative == "local_autograd":
+            value, directions = autograd_prediction(module, inputs)
+        else:
+            if not callable(getattr(module, "local_prediction", None)):
+                raise TypeError("Implement local_prediction or select local_autograd")
+            value, directions = module.local_prediction(*(x.detach() for x in inputs))
+            if not isinstance(value, torch.Tensor) or not callable(directions):
+                raise TypeError("Expected a tensor and a parameter direction function")
+        self._directions.append((value.shape, directions))
+        return value.detach()
+
+    @torch.no_grad()
     def embedding(self, ids, token, position=None):
         self.embeddings.append((ids, token.weight, position))
         value = token(ids)
@@ -34,12 +63,16 @@ class ResidualGroup:
 
     @torch.no_grad()
     def normalize(self, x, layer):
+        if self.learning_rule == "prediction_error":
+            raise ValueError("Include normalization inside the module passed to predict()")
         value = layer(x)
         self.norms.append((layer, value))
         return value
 
     @torch.no_grad()
     def project(self, x, layer):
+        if self.learning_rule == "prediction_error":
+            raise ValueError("Use predict() for the complete branch including its projections")
         if type(layer) is not nn.Linear:
             raise TypeError("Expected a single feature projection")
         value = layer(x)
@@ -70,10 +103,13 @@ class ResidualGroup:
                 pos[: ids.shape[1]] = error.sum(0)
                 yield position, pos
         for layer, x, mask in self.writes:
-            delta = rows(error * mask)
-            yield layer.weight, delta.T @ rows(x)
-            if layer.bias is not None:
-                yield layer.bias, delta.sum(0)
+            yield from linear_directions(layer, x, error * mask)
+        for shape, directions in self._directions:
+            if shape != error.shape:
+                raise ValueError("Each additive predictor must match the group error shape")
+            yield from directions(error)
+        if self.learning_rule != "oja":
+            return
         for layer, x, value in self.features:
             # Oja's subspace rule. The reconstruction uses only this layer's
             # own weight. It never propagates an error to an earlier layer.
@@ -85,7 +121,7 @@ class ResidualGroup:
         for layer, value in self.norms:
             activity = rows(value)
             yield layer.weight, self.local_rate * (1 - activity.square()).sum(0)
-            if layer.bias is not None:
+            if getattr(layer, "bias", None) is not None:
                 yield layer.bias, -self.local_rate * activity.sum(0)
 
 
@@ -102,6 +138,8 @@ class GroupState(State):
         self.group = group
         self.norm = norm
         if norm is not None:
+            if group.learning_rule == "prediction_error":
+                raise ValueError("Put normalization inside the prediction-error branch")
             self.normalized = F.layer_norm(value, norm.normalized_shape, eps=norm.eps)
             value = norm(value)
         parents = () if residual_parent is None else (residual_parent,)

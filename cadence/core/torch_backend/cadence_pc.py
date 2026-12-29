@@ -1,8 +1,9 @@
-"""Adaptive local learning for CadencePC predictors with diagonal gains."""
+"""Adaptive local learning for CadencePC predictors with local transformations."""
 
 import torch
 
 from ...mechanisms.gains import project_gain, transfer_gain
+from .local_transform import LocalTransform
 
 
 class CadencePC:
@@ -39,6 +40,11 @@ class CadencePC:
                 buf.mul_(0.9).addcmul_(g, scale)
                 p.addcmul_(buf, eta)
         for v, grad in gains:
+            if isinstance(v, LocalTransform):
+                norm = torch.stack([g.norm() for g in grad]).norm()
+                eta = self.rate(v, norm, self.gain_lr)
+                v.update(grad, eta / norm.clamp_min(1))
+                continue
             grad = grad - grad.mean()
             norm = grad.norm()
             eta = self.rate(v, norm, self.gain_lr)

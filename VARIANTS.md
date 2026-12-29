@@ -39,11 +39,11 @@ The two designs can give the same initial prediction and still learn differently
 
 ## Local derivatives and feedback
 
-Grouping determines where a model has adjustable states. A separate choice determines how it computes derivatives. **CadencePC’s local trainer limits automatic differentiation to one operation at a time**, even within a group.
+Grouping determines where a model has adjustable states. A separate choice determines how it computes derivatives. Stage-wise learning keeps these derivatives local to individual operations.
 
 For example, suppose a predictor computes $a = Wx$ and applies an activation $\phi(a)$. To find the slope $\phi'(a)$, the trainer takes a detached copy of $a$ and differentiates only $\phi$ at that value. The derivative calculation stops at $a$. The predictor then uses the slope, its own prediction error, and its input $x$ to form a local weight update.
 
-When two trainable stages need to exchange feedback, the local trainer places a predictive state between them. It never backpropagates the output error through the combined function $g(f(x))$.
+When two stages need to exchange feedback during relaxation, the stage-wise trainer places a predictive state between them. Grouped residual branches keep their features fixed during relaxation and send feedback along the identity skip. After relaxation, a group can use Oja updates for internal projections or differentiate the combined predictor $g(f(x))$ with respect to its parameters using the group's own error. The latter uses analytical derivatives or an isolated PyTorch computation. Both stop at the group input. See [residual branches](#residual-branches) for the available learning rules.
 
 ## Latent transformations
 
@@ -101,3 +101,52 @@ The two mechanisms can work together. Transfer can gradually move corrections as
 **Multi-pass prediction** keeps the input fixed and lets the output and hidden states adjust through relaxation. The remaining latent transformations participate in this process.
 
 **Equilibrium** is the reference state at which the local forces balance. Where a direct solution is available, it helps distinguish two reasons predictions can differ. A gap between multi-pass prediction and equilibrium can indicate unfinished relaxation. A gap between one-pass prediction and equilibrium shows the effect of the remaining latent transformations.
+
+## PyTorch local graph components
+
+The following helpers belong to the optional `cadence.torch` API. A call to `LocalGraph.solve` consumes one batch. Use `state.initial` for a forward prediction before training. Call `model.eval()` to disable dropout when scoring.
+
+### Residual branches
+
+- `graph.residual_mlp(parent, up, down, activation="gelu", norm=None, dropout=None, hidden_gain=None, gain=None, grouped=False)` creates states for the hidden activation, the projected output and the residual sum. The optional normalization precedes the first projection. Dropout on the hidden and output projections uses a separate mask per projection, held fixed during relaxation.
+- `graph.residual_attention(parent, qkv, out, heads, rotary=None, norm=None, dropout=None, context_gain=None, gain=None, grouped=False)` accepts a packed `nn.Linear` or a sequence of three linears. The projected features, causal attention probabilities, mixture of values, output projection and sum each get local errors. Probability feedback reaches queries and keys one round later than value feedback in the packed layout. Separate projections also introduce a concatenation state.
+- Both helpers expect a parent state in the same graph. `gain` applies at the residual sum. A hidden or context gain requires a separate state at that location. With `grouped=True`, the branch uses one output state and an identity message along the skip. Choose `learning_rule="oja"` (default), `"frozen"` or `"prediction_error"` independently per branch. Prediction-error learning supports `derivative="analytical"` (default) or `"local_autograd"`.
+- `graph.residual_branch(parent, module, gain=None, derivative="local_autograd")` adds a shape-preserving module to its input with one adjustable output state. The module supplies only the branch contribution. The graph supplies the skip and learns the branch parameters from its output error.
+
+For causal attention with 128 features and eight heads, construct the modules once on the model and reuse them. A learned absolute position table is optional. RoPE rotates queries and keys and applies the inverse rotation to the corresponding feedback.
+
+```python
+from torch import nn
+from cadence.torch import LocalGraph, LocalTransform, RMSNorm, RotaryEmbedding
+
+token = nn.Embedding(65, 128)
+qkv = nn.Linear(128, 384)
+out = nn.Linear(128, 128)
+rotary = RotaryEmbedding(head_dim=16, context=64)
+norm = RMSNorm(128)
+v = LocalTransform(128, structure="full")
+
+def attention_features(ids):
+    graph = LocalGraph()
+    h = graph.embedding(ids, token)
+    h = graph.residual_attention(h, qkv, out, 8, norm=norm, rotary=rotary, gain=v)
+    return graph, h
+```
+
+### Transformer blocks
+
+`TransformerBlock(width, heads)` combines `CausalSelfAttention` and `FeedForward`. Call `h = block.add_to(graph, h)` for each block during training and `x = block(x)` for a forward prediction. By default, each block has two adjustable states. The attention error trains the query, key, value and output projections. The MLP error trains both feedforward projections.
+
+Set `attention_rule` and `mlp_rule` independently in `add_to` to `"prediction_error"`, `"oja"`, `"frozen"` or `"stagewise"`. Pass a `LocalTransform(width)` as `attention_gain` or `mlp_gain` when constructing the block to learn V at that residual sum.
+
+### Convolutions
+
+`graph.conv2d(parent, layer, activation="linear", gain=None, dropout=None)` accepts a clamped tensor or a predictive state in **batch, height, width, channels** order. Supply a standard `nn.Conv2d` with numeric padding and zero padding mode. Stride, dilation and grouped convolutions are supported. `graph.flatten(parent)` keeps the batch axis for an image classifier. Both the convolution and flattening return messages to their immediate parent. For channel dropout, use a mask appropriate to the channels-last layout. Standard `nn.Dropout` supplies elementwise masks.
+
+### V and precision
+
+`LocalTransform(width)` stores a diagonal correction by default. Choose `structure="full"`, `structure="block", block_size=4`, or `structure="full", rank=8` for a dense, block-diagonal or factorized correction. With `structure="full", rank="auto"`, the adaptive update retains a bounded number of singular directions. It uses a dense proposal and SVD and reserves the factor capacity in the checkpoint. All variants start at identity and use a default correction radius of 0.5. Attach the transform to the model before moving it to a device. Its learned values are registered buffers in the model state dictionary. Leave them out of the W optimizer groups. Shared occurrences contribute one summed V update per batch.
+
+For row vectors, initialization and displacement use the inverse of V. The returning message uses its inverse transpose. Local V gradients use the settled state and prediction error. The trainer projects the updated correction back into its radius constraint. Plain tensor gains retain the original centered diagonal update and optional paired transfer. Use `transfer_pairs()` only for those tensor gains.
+
+The automatic precision calculation accounts for outgoing weights in the appropriate V coordinates, activation slope bounds, dropout scaling, convolutional patch overlap, normalization and the current attention projections. A large causal softmax shift triggers direct masked probability evaluation on that row. Small displacements use the scaled difference formula. Monitor the returned residual when changing the model depth or fixing the number of rounds. A short fixed budget can stop before the label signal reaches the earliest states.

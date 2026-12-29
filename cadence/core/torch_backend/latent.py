@@ -120,11 +120,15 @@ class Latent:
         g = z.T @ error / n
         return g if self.mask is None else g * self.mask
 
+    def factor_gradients(self, z, error, n):
+        u, v = self.parameters
+        return z.T @ (error @ v) / n, error.T @ (z @ u) / n
+
     def direction(self, z, error, n, transform=None):
         # Compute the response of Z V to one local gradient step.
         if self.rank is not None and self.spec.rank != "auto":
             u, v = self.parameters
-            gu, gv = z.T @ (error @ v) / n, error.T @ (z @ u) / n
+            gu, gv = self.factor_gradients(z, error, n)
             if transform:
                 gu, gv = transform(self.parameters, (gu, gv))
             norm = (gu.square().sum() + gv.square().sum()).sqrt()

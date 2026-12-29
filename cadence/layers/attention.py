@@ -13,11 +13,20 @@ from .dropout import inverted_mask
 
 
 def multi_head_attention(
-    query, key, value, heads, *, causal=False, dropout_mask=None, fused=False
+    query,
+    key,
+    value,
+    heads,
+    *,
+    causal=False,
+    dropout_mask=None,
+    fused=False,
+    return_weights=False,
 ):
     """Attend over projected (batch, time, width) tensors and merge the heads.
 
     Leave fused off for local forward-mode derivatives or a fixed dropout mask.
+    return_weights=True exposes the per-head weights used for the mixture.
     Query length can differ from key/value length for cross-attention.
     """
     import torch
@@ -34,7 +43,7 @@ def multi_head_attention(
         return x.reshape(batch, x.shape[1], heads, size).transpose(1, 2)
 
     q, k, v = map(split, (query, key, value))
-    if fused and dropout_mask is None:
+    if fused and dropout_mask is None and not return_weights:
         result = torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=causal)
     else:
         scores = (q @ k.transpose(-2, -1)) / sqrt(size)
@@ -45,7 +54,8 @@ def multi_head_attention(
         if dropout_mask is not None:
             weights = weights * dropout_mask
         result = weights @ v
-    return result.transpose(1, 2).reshape(batch, length, width)
+    merged = result.transpose(1, 2).reshape(batch, length, width)
+    return (merged, weights) if return_weights else merged
 
 
 @dataclass(frozen=True)

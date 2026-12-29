@@ -8,6 +8,7 @@ from torch.nn import functional as F
 
 from ...operations.torch_activations import activation, relu_change
 from ...operations.torch_normalization import RMSNorm
+from .local_transform import LocalTransform
 
 
 def rows(x):
@@ -22,16 +23,22 @@ class State:
         # The graph owns the states. A strong reference in both directions
         # would keep an entire batch of GPU tensors alive until cyclic GC.
         self._children = []
-        for port, parent in enumerate(self.parents):
-            parent._children.append((ref(self), port))
         self.gain = gain
         self.ref = reference
-        self.initial = reference if gain is None else reference / gain
+        if isinstance(gain, LocalTransform):
+            if reference.size(-1) != gain.spec.units:
+                raise ValueError("V width must match the last state dimension")
+            self._inverse_v = gain.inverse()
+        else:
+            self._inverse_v = None
+        self.initial = self.coordinates(reference)
         self.value = self.initial
         self.q = torch.zeros_like(reference)
         self.change = 0.0
         self.error = self.q
         self.messages = [0.0] * len(parents)
+        for port, parent in enumerate(self.parents):
+            parent._children.append((ref(self), port))
 
     @property
     def children(self):
@@ -47,8 +54,19 @@ class State:
         self.q = q
         self.value = self.initial + self.scale * self.displacement()
 
+    def coordinates(self, value, *, transpose=False):
+        if self._inverse_v is not None:
+            return self._inverse_v.apply(value, transpose=transpose)
+        return value if self.gain is None else value / self.gain
+
     def displacement(self):
-        return self.q if self.gain is None else self.q / self.gain
+        return self.coordinates(self.q)
+
+    def inverse_bound(self):
+        if self._inverse_v is not None:
+            # ||D||_2 <= ||D||_F <= radius < 1.
+            return (1 - self.gain.spec.radius) ** -2
+        return 1 if self.gain is None else self.gain.abs().amin().square().reciprocal()
 
 
 class Input(State):
@@ -58,11 +76,16 @@ class Input(State):
 class EmbeddingState(State):
     def __init__(self, ids, token, position, gain=None):
         self.ids, self.token, self.position = ids, token.weight, position
-        super().__init__((), token(ids) + position[: ids.size(1)], gain)
+        value = token(ids)
+        super().__init__(
+            (), value if position is None else value + position[: ids.size(1)], gain
+        )
 
     def learn(self):
         table = torch.zeros_like(self.token)
         table.index_add_(0, self.ids.flatten(), rows(self.error))
+        if self.position is None:
+            return ((self.token, table),)
         pos = torch.zeros_like(self.position)
         pos[: self.ids.size(1)] = self.error.sum(0)
         return ((self.token, table), (self.position, pos))
@@ -105,44 +128,116 @@ def gate_change(name, raw, d, scale):
     return torch.where(small, midpoint, difference), slope(name, current)
 
 
-class LinearState(State):
+def gate_bound(name):
+    # Upper bounds on the absolute pointwise derivative. GELU and SiLU
+    # can amplify a perturbation even without trainable weights.
+    return {"gelu": 1.13, "silu": 1.10, "swish": 1.10, "sigmoid": 0.25}.get(name, 1.0)
+
+
+class AffineState(State):
     """One affine predictor and its pointwise gate, with a fixed dropout mask."""
 
     def __init__(self, parent, layer, name="linear", gain=None, dropout=None):
         self.layer, self.name = layer, name
-        self.raw = layer(parent.initial)
+        self.raw = self.predict(parent.initial)
         self.gate = slope(name, self.raw)
         self.mask = 1.0
+        self.amplification = gate_bound(name)
         if dropout is not None and dropout.training and dropout.p:
             self.mask = dropout(torch.ones_like(self.raw))
+            self.amplification *= 0.0 if dropout.p == 1 else 1.0 / (1 - dropout.p)
         super().__init__((parent,), activation(name, self.raw) * self.mask, gain)
 
-    def cost(self, port):
-        weight = self.layer.weight
-        v = self.parents[0].gain
-        return (weight if v is None else weight / v).square().sum()
-
     def refresh(self, dx):
-        d = F.linear(dx, self.layer.weight)
-        change, self.gate = gate_change(self.name, self.raw, d, self.scale)
+        change, self.gate = gate_change(self.name, self.raw, self.push(dx), self.scale)
         self.change = change * self.mask
 
     def feedback(self):
         self.delta = self.error * self.gate * self.mask
         if not isinstance(self.parents[0], Input):
-            self.messages = (self.delta @ self.layer.weight,)
+            self.messages = (self.pull(self.delta),)
 
     def learn(self):
-        delta = rows(self.delta)
-        yield self.layer.weight, delta.T @ rows(self.parents[0].value)
+        if not hasattr(self, "delta"):
+            return
+        yield self.layer.weight, self.correlation(self.parents[0].value, self.delta)
         if self.layer.bias is not None:
-            yield self.layer.bias, delta.sum(0)
+            yield self.layer.bias, rows(self.delta).sum(0)
+
+
+class LinearState(AffineState):
+    def predict(self, x):
+        return self.layer(x)
+
+    def cost(self, port):
+        weight = self.parents[0].coordinates(self.layer.weight, transpose=True)
+        return weight.square().sum() * self.amplification**2
+
+    def push(self, dx):
+        return F.linear(dx, self.layer.weight)
+
+    def pull(self, delta):
+        return delta @ self.layer.weight
+
+    def correlation(self, value, delta):
+        return rows(delta).T @ rows(value)
+
+
+class Conv2dState(AffineState):
+    """NHWC state with a local NCHW PyTorch convolution and its two adjoints."""
+
+    def predict(self, x):
+        if (
+            x.ndim != 4
+            or self.layer.padding_mode != "zeros"
+            or isinstance(self.layer.padding, str)
+        ):
+            raise ValueError("Expected NHWC inputs and numeric zero padding")
+        c = self.layer
+        self.options = dict(
+            stride=c.stride, padding=c.padding, dilation=c.dilation, groups=c.groups
+        )
+        return c(x.movedim(-1, 1)).movedim(1, -1)
+
+    def cost(self, port):
+        # Each input pixel appears at most kh * kw times in the patch matrix.
+        kh, kw = self.layer.kernel_size
+        return self.layer.weight.square().sum() * (kh * kw * self.amplification**2)
+
+    def push(self, dx):
+        return F.conv2d(dx.movedim(-1, 1), self.layer.weight, **self.options).movedim(1, -1)
+
+    def pull(self, delta):
+        shape = self.parents[0].value.movedim(-1, 1).shape
+        dx = nn.grad.conv2d_input(
+            shape, self.layer.weight, delta.movedim(-1, 1), **self.options
+        )
+        return dx.movedim(1, -1)
+
+    def correlation(self, value, delta):
+        return nn.grad.conv2d_weight(
+            value.movedim(-1, 1), self.layer.weight.shape, delta.movedim(-1, 1), **self.options
+        )
+
+
+class FlattenState(State):
+    def __init__(self, parent, gain=None):
+        super().__init__((parent,), parent.initial.flatten(1), gain)
+
+    def refresh(self, dx):
+        self.change = dx.flatten(1)
+
+    def feedback(self):
+        self.messages = (self.error.reshape_as(self.parents[0].value),)
 
 
 class GateState(State):
     def __init__(self, parent, name):
         self.name = name
         super().__init__((parent,), activation(name, parent.initial))
+
+    def cost(self, port):
+        return self.ref.new_tensor(gate_bound(self.name) ** 2)
 
     def refresh(self, dx):
         self.change, _ = gate_change(self.name, self.parents[0].initial, dx, self.scale)
@@ -248,7 +343,8 @@ class ProbabilityState(State):
         self.factor = self.query.size(-1) ** -0.5
         scores = (self.query @ self.key.transpose(-1, -2)) * self.factor
         mask = scores.new_ones(scores.shape[-2:], dtype=torch.bool).triu(1)
-        self.probs = scores.masked_fill(mask, -torch.inf).softmax(-1)
+        self.logits = scores.masked_fill(mask, -torch.inf)
+        self.probs = self.logits.softmax(-1)
         super().__init__((qkv,), self.probs)
 
     def parts(self, value):
@@ -265,11 +361,19 @@ class ProbabilityState(State):
         dr = (dq @ self.key.transpose(-1, -2) + self.q0 @ dk.transpose(-1, -2)) * self.factor
         # Reweight the reference probabilities using expm1 for tiny logit changes.
         s = self.scale.clamp_min(torch.finfo(dr.dtype).tiny)
+        # Keep future keys clamped. A large shift can overflow expm1 or drive
+        # the reweighting denominator to zero. Recompute those rows directly.
+        dr = dr.tril()
         shift = dr * self.scale
-        u = torch.where(shift.abs() < torch.finfo(dr.dtype).eps, dr, shift.expm1() / s)
+        large = shift.abs().amax(-1, keepdim=True) > 0.5
+        small = shift.masked_fill(large, 0)
+        u = torch.where(small.abs() < torch.finfo(dr.dtype).eps, dr, small.expm1() / s)
+        u = u.masked_fill(large, 0)
         avg = (self.ref * u).sum(-1, True)
-        self.change = self.ref * (u - avg) / (1 + s * avg)
-        self.probs = self.ref + self.scale * self.change
+        diff = self.ref * (u - avg) / (1 + s * avg)
+        direct = (self.logits + shift).softmax(-1)
+        self.change = torch.where(large, (direct - self.ref) / s, diff)
+        self.probs = torch.where(large, direct, self.ref + self.scale * diff)
 
     def feedback(self):
         p = self.probs
